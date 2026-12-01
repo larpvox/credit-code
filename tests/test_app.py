@@ -48,6 +48,69 @@ class Basics(unittest.TestCase):
         self.assertFalse(re.search(r"sk-ant-[A-Za-z0-9_-]{20,}", app.PAGE))
 
 
+class Features(unittest.TestCase):
+    def test_edit_diff(self):
+        lines, added, removed = app.edit_diff("Edit", {"old_string": "a\nb\n", "new_string": "a\nc\n"})
+        self.assertEqual((added, removed), (1, 1))
+        self.assertIn(["-", "b"], lines)
+        self.assertIsNone(app.edit_diff("Bash", {"command": "ls"}))
+        long = app.edit_diff("Write", {"content": "x\n" * 999})
+        self.assertEqual((long[1], len(long[0])), (999, app.DIFF_LINES + 1))
+
+    def test_todos_both_ways(self):
+        t = app.Todos()
+        self.assertEqual(t.use("1", "TodoWrite", {"todos": [{"content": "A", "status": "pending"}]}), [{"text": "A", "status": "pending"}])
+        t = app.Todos()
+        self.assertIsNone(t.use("2", "TaskCreate", {"subject": "B"}))
+        self.assertEqual(t.result("2", "Task #7 created successfully: B"), [{"text": "B", "status": "pending"}])
+        self.assertEqual(t.use("3", "TaskUpdate", {"taskId": "7", "status": "completed"})[0]["status"], "completed")
+        self.assertEqual(t.use("4", "TaskUpdate", {"taskId": "7", "status": "deleted"}), [])
+
+    def test_commands_move_to_the_background(self):
+        async def go():
+            chat = app.Chat()
+            chat.shells["a"] = {"command": "make", "status": "running", "bg": False, "task": None, "output": None}
+            await chat.shell_result("a", "Command was manually backgrounded by user with ID: ab12. Output is being written to: /tmp/x y/ab12.output. More.", False)
+            c = chat.shells["a"]
+            self.assertEqual((c["status"], c["bg"], c["task"], c["output"]), ("running", True, "ab12", "/tmp/x y/ab12.output"))
+            await chat.shell_ended("a", "killed")
+            self.assertEqual(c["status"], "stopped")
+            chat.shells["b"] = {"command": "ls", "status": "running", "bg": False, "task": None, "output": None}
+            await chat.shell_result("b", "file.txt", False)
+            self.assertEqual((chat.shells["b"]["status"], chat.shells["b"]["bg"]), ("completed", False))
+
+        asyncio.run(go())
+
+    def test_export_text(self):
+        text = app.chat_markdown([{"type": "user", "text": "Hi"}, {"type": "tool", "summary": "Ran: ls"}, {"type": "text", "text": "Done."}])
+        for part in ("## You", "Hi", "- Ran: ls", "Done."):
+            self.assertIn(part, text)
+
+    def test_plan_mode_blocks_changes_until_approved(self):
+        from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
+
+        async def go():
+            chat = app.Chat()
+            chat.cfg.update(mode="plan", folder=_HOME)
+            chat.always.add("Write")
+            r = await chat.can_use_tool("Write", {"file_path": _HOME + "/x", "content": ""}, None)
+            self.assertIsInstance(r, PermissionResultDeny)
+
+            async def answer(allow, text):
+                while not chat.pending:
+                    await asyncio.sleep(0)
+                next(iter(chat.pending.values()))[0].set_result((allow, text))
+
+            r, _ = await asyncio.gather(chat.can_use_tool("ExitPlanMode", {"plan": "1. x"}, None), answer(False, "smaller"))
+            self.assertIn("smaller", r.message)
+            self.assertEqual(chat.cfg["mode"], "plan")
+            r, _ = await asyncio.gather(chat.can_use_tool("ExitPlanMode", {"plan": "1. x"}, None), answer(True, "risky"))
+            self.assertIsInstance(r, PermissionResultAllow)
+            self.assertEqual((chat.cfg["mode"], r.updated_permissions[0].mode), ("risky", "default"))
+
+        asyncio.run(go())
+
+
 class Server(unittest.TestCase):
     def test_only_the_window_gets_in_and_keys_stay_put(self):
         import aiohttp

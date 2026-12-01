@@ -17,7 +17,11 @@ This is an unofficial, independent project. It is not made, endorsed or supporte
 - An Agents panel to watch, start and stop agents
 - Attach files, drag them in or paste screenshots
 - Edit or regenerate a message, or rewind a chat and undo Claude's file changes
-- A monthly cost count, or Anthropic's own figure if you add an Admin key
+- A monthly cost count, or Anthropic's own figure if you add an Admin key, with an optional meter against your monthly API credit
+- Plan first, then approve: nothing changes until you do
+- Edits shown as colored diffs, and Claude's to-do list as it works
+- Search chats, and export one to Markdown
+- Send a running command to the background, and watch or stop background commands
 - Keep the Mac awake while Claude works, if you want
 
 ## Install the built app
@@ -57,9 +61,15 @@ That puts **Credit Code** in `~/Applications`. The installed app uses this Pytho
 |---|---|
 | `/config` | open the settings menu |
 | `/model`, `/effort`, `/permissions` | change that setting |
+| `/plan` | have Claude plan before changing anything |
+| `/export` | save the chat to Downloads as Markdown |
 | `/folder` | change the project folder (or click the folder at the top) |
 | `/clear` | start a new chat |
 | `/` | see every command |
+
+### Background commands
+
+While a command runs, open its step and choose **Run in background**: Claude carries on in the same conversation. Background commands are listed above the message box, with their output and a **Stop** button. They end when you start or open another chat, change folder or quit. Claude Code may also stop one that is still running after 30 minutes.
 
 ### Approval modes
 
@@ -68,12 +78,13 @@ That puts **Credit Code** in `~/Applications`. The installed app uses this Pytho
 | **Ask before commands** (default) | Commands, web access, other tools, and edits outside the project folder. Reading, edits inside the folder, and read-only commands that Claude Code allows by itself do not ask. |
 | **Ask for risky commands** | Only commands matching a list of risky patterns (deleting, `sudo`, `git push`, publishing and the like). Everything else runs, including edits outside the folder. |
 | **Never ask** | Nothing. |
+| **Plan first** | Claude can read, and file edits are refused, until you approve its plan. Commands that need permission still ask. |
 
 The risky list is pattern matching, not a sandbox: it can miss things. Your Claude Code settings (user and project), including allow rules, hooks and MCP servers, apply here too.
 
 ## Costs
 
-The figure in the sidebar is the app's own estimate unless you add an Admin key. It uses prices written into the code, which can go out of date. The [Console](https://platform.claude.com/cost) is what you are actually charged.
+The figure in the sidebar is the app's own estimate unless you add an Admin key. It uses prices written into the code, which can go out of date. The credit meter (in `/config`) counts the calendar month, while API credits renew on your billing date. The [Console](https://platform.claude.com/cost) is what you are actually charged.
 
 ## Your data
 
@@ -110,7 +121,7 @@ The built app leaves out the copy of Claude Code that ships inside the SDK, and 
 ## Releasing
 
 1. Change `VERSION` in `credit_code.py` and add the version to [CHANGELOG.md](CHANGELOG.md).
-2. Publish a GitHub release tagged `v` plus that version, such as `v1.0.0`.
+2. Publish a GitHub release tagged `v` plus that version, such as `v1.1.0`.
 
 [GitHub Actions](.github/workflows/release.yml) then tests, builds for Apple silicon and Intel, checks that each built app starts, and attaches the zips to the release. A tag that does not match the version fails the build.
 

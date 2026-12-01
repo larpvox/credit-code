@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "Credit Code"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 HOME = Path.home()
 DATA = HOME / ".credit-code"
@@ -34,13 +34,16 @@ SHOTS = DATA / "shots"  # (pictures Claude read, screenshots most: kept to view,
 SHOTS_DAYS = 30
 MAX_UPLOAD = 30 * 1024 * 1024
 EFFORTS = [("low", "Low effort"), ("medium", "Medium effort"), ("high", "High effort"), ("xhigh", "Extra high effort"), ("max", "Max effort")]
-# Approval modes: ask before any command that changes things; ask only before risky ones; never ask.
-MODES = {"ask": "Ask before commands", "risky": "Ask for risky commands", "never": "Never ask"}
+# Approval modes: ask before any command that changes things; ask only before risky ones; never ask; or plan first
+# (nothing changes until the plan is approved).
+MODES = {"ask": "Ask before commands", "risky": "Ask for risky commands", "never": "Never ask", "plan": "Plan first"}
 # (Not acceptEdits: it lets rm, mv and the like through on its own, before this app sees them. In "default" every
 # command and edit comes here, can_use_tool: edits allowed, commands by the mode.)
-SDK_MODE = {"ask": "default", "risky": "default", "never": "bypassPermissions"}
+SDK_MODE = {"ask": "default", "risky": "default", "never": "bypassPermissions", "plan": "plan"}
 AGENT_TOOLS = ("Agent", "Task")
-NO_ASK_TOOLS = {"Agent", "Task", "TaskOutput", "TaskStop", "Edit", "Write", "MultiEdit", "NotebookEdit", "TodoWrite", "Read", "Glob", "Grep", "LS"}
+EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+CREDITS = (0, 100, 200, 500)  # the monthly API credit the meter counts against, in dollars (0: no meter)
+NO_ASK_TOOLS = {"Agent", "Task", "TaskOutput", "TaskStop", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "Edit", "Write", "MultiEdit", "NotebookEdit", "TodoWrite", "Read", "Glob", "Grep", "LS"}
 # What "risky" means: deleting or overwriting work, rewriting git history, publishing, admin rights, piping the web
 # into a shell, touching the system.
 import re
@@ -368,6 +371,110 @@ def tool_summary(name, inp, folder):
     return f"{name}: {short(json.dumps(inp), 140)}"
 
 
+DIFF_LINES, DIFF_WIDTH = 160, 300
+
+
+def edit_diff(name, inp):
+    """An edit as lines to show: ([[sign, text], ...], added, removed), sign "+", "-", " " or "@" (a gap or a note).
+    None for other tools."""
+    import difflib
+    if name == "Edit":
+        pairs = [(inp.get("old_string"), inp.get("new_string"))]
+    elif name == "MultiEdit":
+        pairs = [(e.get("old_string"), e.get("new_string")) for e in inp.get("edits") or [] if isinstance(e, dict)]
+    elif name == "Write":
+        pairs = [("", inp.get("content"))]
+    else:
+        return None
+    lines, added, removed = [], 0, 0
+    for n, (old, new) in enumerate(pairs):
+        if n:
+            lines.append(["@", "⋯"])
+        for k, d in enumerate(difflib.unified_diff(str(old or "").splitlines(), str(new or "").splitlines(), lineterm="", n=2)):
+            if k < 2:  # (the two file name lines)
+                continue
+            if d.startswith("@@"):
+                if lines and lines[-1][0] != "@":
+                    lines.append(["@", "⋯"])
+                continue
+            added += d[0] == "+"
+            removed += d[0] == "-"
+            lines.append([d[0], d[1:DIFF_WIDTH + 1]])
+    if len(lines) > DIFF_LINES:
+        lines = lines[:DIFF_LINES] + [["@", f"⋯ {len(lines) - DIFF_LINES} more lines"]]
+    return (lines, added, removed) if lines else None
+
+
+def tool_event(b_id, name, inp, folder):
+    ev = {"type": "tool", "id": b_id, "summary": tool_summary(name, inp, folder)}
+    d = edit_diff(name, inp)
+    if d:
+        ev.update(diff=d[0], added=d[1], removed=d[2])
+    return ev
+
+
+BACKGROUNDED = re.compile(r"(?:running in (?:the )?background|backgrounded[^\n]{0,60}?) with ID: ([A-Za-z0-9_-]+)")
+OUTPUT_FILE = re.compile(r"Output is being written to: (.+?\.output)")
+SHELL_TAIL = 20000  # characters of a background command's output shown
+
+
+class Todos:
+    """Claude's to-do list, followed from its tool calls: TodoWrite (the whole list each time), or TaskCreate and
+    TaskUpdate (one item at a time, an item's number coming back in TaskCreate's result)."""
+
+    def __init__(self):
+        self.items = {}    # number -> {"text", "status"}
+        self.waiting = {}  # TaskCreate calls not yet answered: call id -> text
+
+    def list(self):
+        return [dict(v) for v in self.items.values()]
+
+    def use(self, b_id, name, inp):
+        """The list after this call, or None if it didn't change."""
+        if name == "TodoWrite":
+            self.items = {str(n): {"text": str(t.get("content") or ""), "status": t.get("status") or "pending"}
+                          for n, t in enumerate(inp.get("todos") or [], 1) if isinstance(t, dict)}
+            return self.list()
+        if name == "TaskCreate":
+            self.waiting[b_id] = str(inp.get("subject") or inp.get("description") or "Task")
+        if name == "TaskUpdate":
+            key = str(inp.get("taskId") or "")
+            item = self.items.get(key)
+            if not item:
+                return None
+            if inp.get("status") == "deleted":
+                del self.items[key]
+            else:
+                item["status"] = inp.get("status") or item["status"]
+                item["text"] = inp.get("subject") or item["text"]
+            return self.list()
+        return None
+
+    def result(self, b_id, text, error=False):
+        subject = self.waiting.pop(b_id, None)
+        m = re.search(r"#(\d+)", text or "")
+        if subject is None or error or not m:
+            return None
+        self.items[m.group(1)] = {"text": subject, "status": "pending"}
+        return self.list()
+
+
+def chat_markdown(log):
+    """The chat shown, as a Markdown document: messages, replies, and a line for each step."""
+    out = ["# Chat", ""]
+    for ev in log:
+        t = ev.get("type")
+        if t == "user":
+            out += ["## You", "", ev.get("text", ""), ""]
+        elif t == "text":
+            out += [ev.get("text", ""), ""]
+        elif t == "tool":
+            out += ["- " + ev.get("summary", "").replace("\n", " "), ""]
+        elif t == "compacted":
+            out += ["*(Chat condensed here.)*", ""]
+    return "\n".join(out)
+
+
 def result_images(content):
     """The pictures in a tool's result (Claude reading a screenshot: base64 image blocks), saved once each under SHOTS
     by their hash: their addresses, for the page to show (it dropped them: only the text was kept)."""
@@ -536,11 +643,14 @@ class Chat:
         self.awake = Awake()
         self.bg_agents = set()      # those started in the background (their call returns at once)
         self.agent_types = ["general-purpose", "Explore", "Plan"]
+        self.shells = {}            # this chat's commands: the Bash call's id -> its state
+        self.restart_due = False    # a settings change waiting for background commands to end
+        self.todos = Todos()
 
     # -- to the window(s)
     def update_awake(self):
         mode = self.cfg.get("awake", "off")
-        on = mode == "open" or (mode == "working" and (self.busy or bool(self.running)))
+        on = mode == "open" or (mode == "working" and (self.busy or bool(self.running) or bool(self.background())))
         before = (bool(self.awake.caf), self.awake.lid)
         self.awake.set(on, self.cfg.get("awake_lid", False))
         return before != (bool(self.awake.caf), self.awake.lid)
@@ -571,15 +681,85 @@ class Chat:
         self.busy = b
         await self.emit({"type": "busy", "busy": b}, keep=False)
 
+    # -- commands, and those running in the background
+    def background(self):
+        return [c for c in self.shells.values() if c["bg"] and c["status"] == "running"]
+
+    async def shell_event(self, b_id):
+        c = self.shells[b_id]
+        await self.emit({"type": "shell", "id": b_id, "command": c["command"], "status": c["status"], "bg": c["bg"],
+                         "stoppable": bool(c["task"])})
+        if self.update_awake():
+            await self.emit({"type": "awake", "on": bool(self.awake.caf), "lid": self.awake.lid}, keep=False)
+
+    async def shell_result(self, b_id, text, error):
+        """A Bash call answered: finished, or gone to the background (its answer says where its output goes)."""
+        c = self.shells.get(b_id)
+        if not c or c["status"] != "running":
+            return
+        moved, out = BACKGROUNDED.search(text or ""), OUTPUT_FILE.search(text or "")
+        if moved and not error:
+            c.update(bg=True, task=c["task"] or moved.group(1), output=out.group(1) if out else c["output"])
+        else:
+            c["status"] = "failed" if error else "completed"
+        await self.shell_event(b_id)
+
+    async def shell_ended(self, b_id, status, output=None):
+        c = self.shells[b_id]
+        c["output"] = output or c["output"]
+        if c["status"] == "running":
+            c["status"] = "stopped" if status == "killed" else status
+            await self.shell_event(b_id)
+
+    async def to_background(self, b_id):
+        """A running command moved to the background, as Ctrl+B does in Claude Code: its call returns at once and
+        Claude carries on in the same conversation (nothing is interrupted, so its prompt cache stays)."""
+        c = self.shells.get(b_id)
+        if not c or c["bg"] or c["status"] != "running" or not self.client:
+            return
+        try:
+            r = await asyncio.wait_for(self.client._query._send_control_request({"subtype": "background_tasks", "tool_use_id": b_id}), 10)
+            if (r or {}).get("backgrounded") is False:
+                await self.emit({"type": "note", "text": "That command can't move yet. Try again in a moment."}, keep=False)
+        except Exception as ex:
+            await self.emit({"type": "error", "message": f"Couldn't move that command to the background: {ex}"}, keep=False)
+
+    async def stop_shell(self, b_id):
+        c = self.shells.get(b_id)
+        if not c or c["status"] != "running" or not c["task"] or not self.client:
+            return
+        try:
+            await self.client.stop_task(c["task"])
+        except Exception as ex:
+            await self.emit({"type": "error", "message": f"Couldn't stop that command: {ex}"}, keep=False)
+
+    def shell_output(self, b_id):
+        """The end of a background command's output, from the file Claude Code writes it to."""
+        path = (self.shells.get(b_id) or {}).get("output")
+        if not path:
+            return ""
+        try:
+            with open(path, "rb") as f:
+                f.seek(max(0, os.fstat(f.fileno()).st_size - SHELL_TAIL))
+                return f.read().decode("utf-8", "replace")
+        except OSError:
+            return ""
+
     # -- the SDK
     async def can_use_tool(self, name, inp, ctx):
         from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
         key = f"Bash:{inp.get('command')}" if name == "Bash" else name
         mode = self.cfg.get("mode", "ask")
+        if name == "ExitPlanMode":
+            return await self.approve_plan(inp)
         fp = str(inp.get("file_path") or inp.get("notebook_path") or "")
         outside = name in ("Edit", "Write", "MultiEdit", "NotebookEdit") and fp and not os.path.abspath(fp).startswith(
             (os.path.abspath(self.cfg["folder"]) + os.sep, str(UPLOADS) + os.sep))
-        if mode == "never" or key in self.always or (name in NO_ASK_TOOLS and not outside) or (mode == "risky" and not (name == "Bash" and risky(inp.get("command")))):
+        if mode == "plan":
+            plans = os.path.abspath(HOME / ".claude" / "plans") + os.sep
+            if name in EDIT_TOOLS and not (fp and os.path.abspath(fp).startswith(plans)):
+                return PermissionResultDeny(message="Plan mode: change nothing until the user approves the plan.")
+        if mode == "never" or (mode != "plan" and key in self.always) or (name in NO_ASK_TOOLS and (not outside or mode == "plan")) or (mode == "risky" and not (name == "Bash" and risky(inp.get("command")))):
             return PermissionResultAllow(updated_input=inp)
         pid = uuid.uuid4().hex
         fut = asyncio.get_running_loop().create_future()
@@ -595,6 +775,33 @@ class Chat:
                 self.always.add(key)
             return PermissionResultAllow(updated_input=inp)
         return PermissionResultDeny(message="The user said no to this. Ask them what to do instead.")
+
+    async def approve_plan(self, inp):
+        """Claude's plan, put to the user: approved (with how to ask from then on), or sent back with what to change."""
+        from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
+        from claude_agent_sdk.types import PermissionUpdate
+        plan = inp.get("plan") or ""
+        if not plan and inp.get("planFilePath"):
+            try:
+                plan = Path(inp["planFilePath"]).read_text()
+            except OSError:
+                pass
+        pid = uuid.uuid4().hex
+        fut = asyncio.get_running_loop().create_future()
+        ev = {"type": "plan", "id": pid, "plan": plan or "(Claude sent no plan text.)"}
+        self.pending[pid] = (fut, ev)
+        await self.emit(ev, keep=False)
+        allow, answer = await fut
+        self.pending.pop(pid, None)
+        await self.emit({"type": "perm_done", "id": pid}, keep=False)
+        if not allow:
+            more = f" They said: {answer}" if isinstance(answer, str) and answer else ""
+            return PermissionResultDeny(message="The user wants to keep planning. Revise the plan; change nothing yet." + more)
+        self.cfg["mode"] = answer if answer in ("ask", "risky") else "ask"
+        save_config(self.cfg)
+        await self.emit({"type": "settings"}, keep=False)
+        return PermissionResultAllow(updated_input=inp, updated_permissions=[
+            PermissionUpdate(type="setMode", mode=SDK_MODE[self.cfg["mode"]], destination="session")])
 
     def options(self):
         from claude_agent_sdk import ClaudeAgentOptions
@@ -637,6 +844,11 @@ class Chat:
                 pass
         self.client = None
         self.last_total = None      # the connection's running total; None until its first reply
+        self.restart_due = False
+        for b_id, c in list(self.shells.items()):
+            if c["status"] == "running":
+                c["status"] = "stopped"
+                await self.shell_event(b_id)
 
     def context_soon(self):
         """The context meter again during a reply (after a step of the main chat's), at most every CTX_EVERY s, one at a
@@ -709,6 +921,8 @@ class Chat:
         if not Path(self.cfg["folder"]).is_dir():
             await self.emit({"type": "error", "message": f"The project folder {self.cfg['folder']} doesn't exist. Set it in Settings."}, keep=False)
             return
+        if self.restart_due and not self.background():
+            await self.close_client()
         await self.emit({"type": "user", "text": text, "ts": now_iso()})
         await self.set_busy(True)
         self.task = asyncio.create_task(self._run(text))
@@ -841,7 +1055,14 @@ class Chat:
                 elif isinstance(b, TextBlock) and b.text.strip():
                     await self.emit({"type": "text", "text": b.text})
                 elif isinstance(b, ToolUseBlock):
-                    await self.emit({"type": "tool", "id": b.id, "summary": tool_summary(b.name, b.input or {}, self.cfg["folder"])})
+                    await self.emit(tool_event(b.id, b.name, b.input or {}, self.cfg["folder"]))
+                    items = self.todos.use(b.id, b.name, b.input or {})
+                    if items is not None:
+                        await self.emit({"type": "todos", "items": items})
+                    if b.name == "Bash":
+                        self.shells[b.id] = {"command": short((b.input or {}).get("command", ""), 300), "status": "running",
+                                             "bg": bool((b.input or {}).get("run_in_background")), "task": None, "output": None}
+                        await self.shell_event(b.id)
                     if b.name in AGENT_TOOLS:
                         self.agents.setdefault(b.id, None)
                         ev = self.agent_start(b.id, b.input)
@@ -859,11 +1080,18 @@ class Chat:
                 if isinstance(b, ToolResultBlock):
                     await self.emit({"type": "tool_result", "id": b.tool_use_id, "error": bool(b.is_error),
                                      "preview": short(result_text(b.content), 600), "images": result_images(b.content)})
+                    await self.shell_result(b.tool_use_id, result_text(b.content), bool(b.is_error))
+                    items = self.todos.result(b.tool_use_id, result_text(b.content), bool(b.is_error))
+                    if items is not None:
+                        await self.emit({"type": "todos", "items": items})
                     if b.tool_use_id in self.agents and b.tool_use_id not in self.bg_agents:
                         await self.emit({"type": "agent_done", "agent": b.tool_use_id, "status": "failed" if b.is_error else "completed",
                                          "summary": short(agent_report(result_text(b.content)), 6000)})
         elif isinstance(m, TaskStartedMessage):
-            if m.tool_use_id:
+            if m.tool_use_id in self.shells:
+                self.shells[m.tool_use_id]["task"] = m.task_id
+                await self.shell_event(m.tool_use_id)
+            elif m.tool_use_id:
                 self.agents[m.tool_use_id] = m.task_id
         elif isinstance(m, TaskProgressMessage):
             if m.tool_use_id:
@@ -871,10 +1099,16 @@ class Chat:
                 await self.emit({"type": "agent_progress", "agent": m.tool_use_id, "now": m.description, "tools": u.get("tool_uses"),
                                  "tokens": u.get("total_tokens")}, keep=False)
         elif isinstance(m, TaskNotificationMessage):
-            if m.tool_use_id:
+            shell = m.tool_use_id if m.tool_use_id in self.shells else next((i for i, c in self.shells.items() if c["task"] == m.task_id), None)
+            if shell:
+                await self.shell_ended(shell, m.status, m.output_file)
+            elif m.tool_use_id:
                 await self.emit({"type": "agent_done", "agent": m.tool_use_id, "status": m.status, "summary": m.summary or ""})
         elif isinstance(m, TaskUpdatedMessage):
             st = (m.patch or {}).get("status") or m.status
+            shell = next((i for i, c in self.shells.items() if c["task"] == m.task_id), None)
+            if shell and st in TERMINAL_TASK_STATUSES:
+                await self.shell_ended(shell, st)
             agent = next((a for a, t in self.agents.items() if t == m.task_id), None)
             if agent and st in TERMINAL_TASK_STATUSES:
                 await self.emit({"type": "agent_done", "agent": agent, "status": "stopped" if st == "killed" else st, "summary": ""})
@@ -931,18 +1165,35 @@ class Chat:
         if self.busy:
             await self.stop()
         await self.close_client()
+        self.shells = {}
         self.session_id = None
         self.fork = None
         self.log = []
+        self.todos = Todos()
         self.always = set()
         self.agents = {}
         self.bg_agents = set()
         self.running = set()
         await self.emit({"type": "reset", "session": None}, keep=False)
 
+    async def export(self):
+        if not any(ev.get("type") == "user" for ev in self.log):
+            await self.emit({"type": "note", "text": "Nothing to export yet."}, keep=False)
+            return
+        folder = HOME / "Downloads"
+        path = folder / f"credit-code-chat-{datetime.now():%Y%m%d-%H%M%S}.md"
+        try:
+            folder.mkdir(exist_ok=True)
+            path.write_text(chat_markdown(self.log), encoding="utf-8")
+        except OSError as ex:
+            await self.emit({"type": "error", "message": f"Couldn't export the chat: {ex}"}, keep=False)
+            return
+        await self.emit({"type": "note", "text": f"Chat saved to {path}"}, keep=False)
+
     def events(self, msgs):
         """A saved transcript as the window's events."""
         out, agents = [], set()
+        self.todos = Todos()
         reply_ts = None  # (the reply's last message: its time goes under the reply)
 
         def stamp():
@@ -971,8 +1222,11 @@ class Chat:
                         if b.get("type") == "tool_result":
                             out.append({"type": "tool_result", "id": b.get("tool_use_id"), "error": bool(b.get("is_error")), "ts": getattr(sm, "ts", None),
                                         "preview": short(result_text(b.get("content")), 600), "images": result_images(b.get("content"))})
+                            items = self.todos.result(b.get("tool_use_id"), result_text(b.get("content")), bool(b.get("is_error")))
+                            if items is not None:
+                                out.append({"type": "todos", "items": items})
                             if b.get("tool_use_id") in agents:
-                                out[-1]["full"] = short(agent_report(result_text(b.get("content"))), 6000)
+                                next(e for e in reversed(out) if e["type"] == "tool_result")["full"] = short(agent_report(result_text(b.get("content"))), 6000)
             elif sm.type == "assistant" and isinstance(content, list):
                 for b in content:
                     if b.get("type") == "thinking" and (b.get("thinking") or "").strip():
@@ -980,7 +1234,10 @@ class Chat:
                     elif b.get("type") == "text" and b.get("text", "").strip():
                         out.append({"type": "text", "text": b["text"]})
                     elif b.get("type") == "tool_use":
-                        out.append({"type": "tool", "id": b.get("id"), "summary": tool_summary(b.get("name"), b.get("input") or {}, self.cfg["folder"])})
+                        out.append(tool_event(b.get("id"), b.get("name"), b.get("input") or {}, self.cfg["folder"]))
+                        items = self.todos.use(b.get("id"), b.get("name"), b.get("input") or {})
+                        if items is not None:
+                            out.append({"type": "todos", "items": items})
                         if b.get("name") in AGENT_TOOLS:
                             agents.add(b.get("id"))
                             out.append(dict(self.agent_start(b.get("id"), b.get("input")), ts=getattr(sm, "ts", None)))
@@ -1012,6 +1269,7 @@ class Chat:
         if self.busy:
             return
         await self.close_client()
+        self.shells = {}
         self.session_id = sid
         self.fork = None
         self.always = set()
@@ -1050,6 +1308,7 @@ class Chat:
                 msgs = []
         prompts = [i for i, sm in enumerate(msgs) if not sm.parent_tool_use_id and is_prompt(sm)]
         await self.close_client()
+        self.shells = {}
         self.always = set()
         self.agents = {}
         self.bg_agents = set()
@@ -1057,6 +1316,7 @@ class Chat:
         if index <= 0 or index >= len(prompts) + (0 if prompts else 1) or not msgs:
             # The first message (or nothing saved to branch from): a fresh chat with it.
             self.session_id, self.fork, self.log = None, None, []
+            self.todos = Todos()
         else:
             at = prompts[index]
             self.fork = {"from": self.session_id, "at": msgs[at - 1].uuid, "drops": msgs[at].uuid}
@@ -1091,9 +1351,11 @@ class Chat:
                 err = f"The chat was rewound, but Claude's file changes couldn't be undone ({short(str(ex), 160)}). Chats from before this update have no saved file states."
             self.fork = fork
         await self.close_client()
+        self.shells = {}
         self.always, self.agents, self.bg_agents, self.running = set(), {}, set(), set()
         if index == 0:
             self.session_id, self.fork, self.log = None, None, []
+            self.todos = Todos()
         else:
             self.fork = {"from": self.fork["from"] if self.fork else self.session_id, "at": msgs[at - 1].uuid, "drops": msgs[at].uuid}
             self.log = self.events(msgs[:at])
@@ -1154,6 +1416,7 @@ def make_app(chat):
         return web.json_response({
             "hasKey": bool(k), "hasAdmin": bool(c.get("admin_key")), "keyHint": (k[:10] + "…" + k[-4:]) if k else "", "folder": c["folder"],
             "folderOk": Path(c["folder"]).is_dir(), "model": c["model"], "models": MODELS, "effort": c.get("effort", "high"), "efforts": EFFORTS, "mode": c["mode"], "modes": list(MODES.items()),
+            "credit": c.get("credit", 0),
             "recent": [f for f in c.get("recent", []) if Path(f).is_dir()],
             "month": c.get("spend", {}).get(month_key(), 0.0), "session": chat.session_id, "busy": chat.busy, "ctx": chat.ctx, "agentTypes": chat.agent_types,
             "steps": c.get("steps", "collapse"), "hiddenAgents": c.get("hidden_agents", []),
@@ -1165,6 +1428,7 @@ def make_app(chat):
         body = await req.json()
         c = chat.cfg
         restart = False
+        old_folder = chat.cfg["folder"]
         if body.get("api_key"):
             c["api_key"] = body["api_key"].strip()
             restart = True
@@ -1196,6 +1460,8 @@ def make_app(chat):
                     await chat.client.set_permission_mode(SDK_MODE[c["mode"]])
                 except Exception:
                     restart = True
+        if body.get("credit") in CREDITS:
+            c["credit"] = body["credit"]
         if body.get("steps") in ("collapse", "show"):
             c["steps"] = body["steps"]
         if body.get("awake") in AWAKE_MODES:
@@ -1222,7 +1488,11 @@ def make_app(chat):
                 pass
         save_config(c)
         if restart and not chat.busy:
-            await chat.close_client()
+            if chat.background() and c["folder"] == old_folder:  # (a new folder can't wait)
+                chat.restart_due = True
+                await chat.emit({"type": "note", "text": "That change applies once the background commands have ended."}, keep=False)
+            else:
+                await chat.close_client()
         return await state(req)
 
     async def pick_folder(_):
@@ -1318,6 +1588,12 @@ def make_app(chat):
                 await chat.stop_agent(m["agent"])
             elif t == "new":
                 await chat.new_chat()
+            elif t == "background" and m.get("id"):
+                await chat.to_background(m["id"])
+            elif t == "stop_shell" and m.get("id"):
+                await chat.stop_shell(m["id"])
+            elif t == "export":
+                await chat.export()
             elif t == "edit" and isinstance(m.get("index"), int):
                 await chat.edit(m["index"], m.get("text", ""))
             elif t == "rewind" and isinstance(m.get("index"), int):
@@ -1327,7 +1603,7 @@ def make_app(chat):
             elif t == "perm" and m.get("id") in chat.pending:
                 fut, _ = chat.pending[m["id"]]
                 if not fut.done():
-                    fut.set_result((bool(m.get("allow")), bool(m.get("always"))))
+                    fut.set_result((bool(m.get("allow")), str(m.get("answer") or "")[:4000] if "answer" in m else bool(m.get("always"))))
         chat.sockets.discard(ws)
         return ws
 
@@ -1388,6 +1664,11 @@ def make_app(chat):
     app.router.add_get(r"/static/{name:marked\.js|purify\.js}", static)
     app.router.add_post("/api/warm", warm)
     app.router.add_get("/api/state", state)
+
+    async def shell(req):
+        return web.json_response({"text": chat.shell_output(req.query.get("id", ""))})
+
+    app.router.add_get("/api/shell", shell)
     app.router.add_get("/api/official", official_cost)
     app.router.add_post("/api/config", config)
     app.router.add_post("/api/folder", pick_folder)
@@ -1668,11 +1949,33 @@ button#folder{cursor:pointer;flex-shrink:1;min-width:0}button#folder:hover{color
 #cfg button.sel{background:var(--hover)}#cfg .n{width:14px;color:var(--muted);font:12px var(--mono);flex-shrink:0}
 #cfg .l{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #cfg .v{color:var(--muted);max-width:60%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#cfg .on{color:var(--accent);width:14px;flex-shrink:0}
+#search{margin:0 10px 4px;padding:5px 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--fg);font:13px var(--sans);outline:0}
+#search:focus{border-color:var(--accent)}
+.tool .stat{font:12px var(--mono);flex-shrink:0}.stat i{font-style:normal;color:var(--ok)}.stat b{font-weight:400;color:var(--err);margin-left:6px}
+.diff{margin:4px 0 8px 23px;padding:6px 0;background:var(--code);border-radius:8px;font:12px/1.5 var(--mono);max-height:320px;overflow:auto}
+.diff div{white-space:pre;padding:0 10px;min-width:max-content;color:var(--soft)}
+.diff .add{background:color-mix(in srgb,var(--ok) 18%,transparent)}.diff .del{background:color-mix(in srgb,var(--err) 18%,transparent)}.diff .gap{color:var(--muted)}
+#todos{background:var(--side);border:1px solid var(--line);border-radius:12px;margin-bottom:8px;padding:6px 12px;font-size:13px}#todos[hidden]{display:none}
+#todos summary{cursor:pointer;color:var(--muted)}#todos ul{list-style:none;margin:4px 0 2px;padding:0;max-height:160px;overflow:auto}
+#todos li{display:flex;gap:8px;align-items:baseline;padding:1px 0}#todos li::before{content:"";width:8px;height:8px;border:1.5px solid var(--muted);border-radius:50%;flex-shrink:0}
+#todos li.in_progress{color:var(--fg);font-weight:500}#todos li.in_progress::before{border-color:var(--accent);background:var(--accent)}
+#todos li.completed{color:var(--muted);text-decoration:line-through}#todos li.completed::before{border-color:var(--ok);background:var(--ok)}
+.perm .plan{max-height:46vh;overflow:auto;margin-bottom:12px}.perm textarea{width:100%;margin-bottom:10px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);font:14px var(--sans);resize:vertical;outline:0}
+.meter{height:5px;border-radius:99px;background:var(--line);margin:3px 0;overflow:hidden}.meter i{display:block;height:100%;background:var(--accent)}.meter.mid i{background:var(--amber)}.meter.hi i{background:var(--err)}
+#side footer #spend.metered{white-space:normal}
+#shells{background:var(--side);border:1px solid var(--line);border-radius:12px;margin-bottom:8px;padding:6px 12px;font-size:13px}#shells[hidden]{display:none}
+#shells summary{cursor:pointer;color:var(--muted)}#shells>div{max-height:240px;overflow:auto}
+.sh .shrow{display:flex;align-items:center;gap:8px;padding:3px 0}.sh code{flex:1;min-width:0;font:12px var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sh .shs{color:var(--muted);font-size:12px}.sh.completed .dot{background:var(--ok);animation:none}.sh.failed .dot{background:var(--err);animation:none}.sh.stopped .dot{animation:none}
+.sh button,.bgbtn{border:1px solid var(--line);background:var(--panel);border-radius:6px;font:12px var(--sans);padding:2px 9px;color:var(--soft)}.sh button:hover,.bgbtn:hover{background:var(--hover);color:var(--fg)}
+.sh pre{margin:2px 0 6px;padding:8px 10px;background:var(--code);border-radius:8px;font:12px/1.5 var(--mono);max-height:160px;overflow:auto;white-space:pre-wrap}
+.bgbtn{margin:4px 0 8px 23px}
 </style></head>
 <body>
 <nav id="side">
   <header><svg class="ic logo" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M8 9l3 3-3 3M13 15h4"/></svg><h1>Credit Code</h1><span class="ver" title="Version">v{{VERSION}}</span></header>
   <button id="newBtn"><i><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></i> New chat</button>
+  <input id="search" type="search" placeholder="Search chats" aria-label="Search chats" autocomplete="off">
   <div id="list"></div>
   <footer><div id="spend"></div><span id="awakeChip" hidden title="Keeping the Mac awake"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19"/></svg>Keeping the Mac awake</span><button id="setBtn" title="Settings" aria-label="Settings"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg></button></footer>
 </nav>
@@ -1683,6 +1986,8 @@ button#folder{cursor:pointer;flex-shrink:1;min-width:0}button#folder:hover{color
     <div id="cmds"></div>
     <div id="cfg" tabindex="-1" role="menu" hidden></div>
     <button id="toBottom" hidden title="Scroll to the latest"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M6 13l6 6 6-6"/></svg></button>
+    <details id="shells" hidden open><summary></summary><div></div></details>
+    <details id="todos" hidden open><summary></summary><ul></ul></details>
     <div id="box">
       <div id="chips"></div>
       <textarea id="input" rows="1" placeholder="How can I help?"></textarea>
@@ -1749,7 +2054,7 @@ async function loadCommands() { try { commands = await (await fetch("/api/comman
 function cmdMatches() {
   const v = input.value; if (!v.startsWith("/") || /\s/.test(v)) return [];
   const q = v.slice(1).toLowerCase();
-  return LOCAL_COMMANDS.concat(commands.filter((c) => !Object.hasOwn(MENU_COMMANDS, c.name))).filter((c) => c.name.toLowerCase().includes(q)).sort((a, b) => (b.name.toLowerCase().startsWith(q)) - (a.name.toLowerCase().startsWith(q))).slice(0, 40);
+  return LOCAL_COMMANDS.concat(commands.filter((c) => !isLocal(c.name))).filter((c) => c.name.toLowerCase().includes(q)).sort((a, b) => (b.name.toLowerCase().startsWith(q)) - (a.name.toLowerCase().startsWith(q))).slice(0, 40);
 }
 function cmdMenu() {
   const box = $("#cmds"), list = cmdMatches(); box.innerHTML = "";
@@ -1760,7 +2065,7 @@ function cmdMenu() {
     r.onmousedown = (e) => { e.preventDefault(); pickCmd(c); }; box.appendChild(r); });
   box.classList.add("on"); box.querySelector(".sel")?.scrollIntoView({ block: "nearest" });
 }
-function pickCmd(c) { if (Object.hasOwn(MENU_COMMANDS, c.name)) return menuCommand("/" + c.name); input.value = "/" + c.name + " "; $("#cmds").classList.remove("on"); input.focus(); grow(); }
+function pickCmd(c) { if (isLocal(c.name)) return menuCommand("/" + c.name); input.value = "/" + c.name + " "; $("#cmds").classList.remove("on"); input.focus(); grow(); }
 function editMsg(box) {
   if (busy) return;
   const [t, files] = splitAttach(box.dataset.text);
@@ -1973,7 +2278,7 @@ function handle(ev) {
     case "agent_types": fillTypes(ev.list); break;
     case "replay": replaying = ev.on; break;
     case "awake": showAwake(ev); break;
-    case "reset": clearAgents(); stepGroup = null; liveThink = null; showCtx(null); userCount = 0; msgs.innerHTML = ""; tools = {}; live = null; liveText = ""; current = ev.session; markList(); if (!ev.session && !ev.quiet) welcome(); break;
+    case "reset": clearAgents(); showTodos([]); clearShells(); stepGroup = null; liveThink = null; showCtx(null); userCount = 0; msgs.innerHTML = ""; tools = {}; live = null; liveText = ""; current = ev.session; markList(); if (!ev.session && !ev.quiet) welcome(); break;
     case "user": endLive(); { const box = div("ubox"); const d = div("msg user"); const [t, files] = splitAttach(ev.text); d.textContent = t;
       const idx = userCount++; box.dataset.idx = idx; box.dataset.text = ev.text;
       for (const f of files) { if (/\.(png|jpe?g|gif|webp)$/i.test(f)) { const i = document.createElement("img"); i.src = "/uploads/" + f.split("/uploads/")[1]; d.appendChild(i); } else { const s = div("file", ICON.file + " " + escapeHtml(f.split("/").pop())); d.appendChild(s); } }
@@ -2004,12 +2309,17 @@ function handle(ev) {
     case "tool": {
       endLive();
       const d = document.createElement("details"); d.className = "tool"; const s = document.createElement("summary"); s.innerHTML = "<span class='dot'></span><span class='tx'></span>"; s.querySelector(".tx").textContent = ev.summary; s.title = ev.summary; d.appendChild(s);
+      if (ev.diff) showDiff(d, ev);
       tools[ev.id] = d; add(d); break; }
     case "tool_result": {
       const d = tools[ev.id]; if (!d) break; d.classList.add(ev.error ? "bad" : "ok"); refreshGroup(d.closest(".steps"));
       if (ev.images?.length) { d.classList.add("pic"); d.querySelector("summary .tx").insertAdjacentHTML("afterend", "<span class='ptag'>🖼 " + (ev.images.length > 1 ? ev.images.length + " pictures" : "picture") + "</span>"); const row = div("thumbs"); for (const u of ev.images) { const im = document.createElement("img"); im.src = u; im.loading = "lazy"; im.title = "Click to view"; im.onclick = () => viewImage(u); row.appendChild(im); } d.appendChild(row); d.open = true; refreshGroup(d.closest(".steps")); }
-      if (ev.preview) { const p = document.createElement("pre"); p.textContent = ev.preview; d.appendChild(p); } break; }
+      if (ev.preview && (ev.error || !d.querySelector(".diff"))) { const p = document.createElement("pre"); p.textContent = ev.preview; d.appendChild(p); } break; }
     case "perm": perm(ev); break;
+    case "plan": plan(ev); break;
+    case "todos": showTodos(ev.items); break;
+    case "shell": shellState(ev); break;
+    case "settings": refreshSettings(); break;
     case "perm_done": { const p = document.getElementById("perm-" + ev.id); if (p) p.remove(); break; }
     case "done":
       endLive();
@@ -2030,6 +2340,82 @@ function handle(ev) {
     case "sessions": loadList(); break;
   }
 }
+function showDiff(d, ev) {
+  const stat = document.createElement("span"); stat.className = "stat"; stat.innerHTML = "<i>+" + (+ev.added) + "</i><b>\u2212" + (+ev.removed) + "</b>"; d.querySelector("summary").appendChild(stat);
+  const box = div("diff"), cls = { "+": "add", "-": "del", "@": "gap" };
+  for (const [sign, text] of ev.diff) { const l = div(cls[sign] || ""); l.textContent = (sign === "@" ? "" : sign + " ") + text; box.appendChild(l); }
+  d.appendChild(box);
+}
+function showTodos(items) {
+  const box = $("#todos"); box.hidden = !items.length; const ul = box.querySelector("ul"); ul.innerHTML = "";
+  if (!items.length) return;
+  const done = items.filter((t) => t.status === "completed").length, now = items.find((t) => t.status === "in_progress");
+  box.querySelector("summary").textContent = "To-do \u00b7 " + done + " of " + items.length + " done" + (now ? " \u00b7 " + now.text : "");
+  if (done === items.length) box.open = false; else if (!done) box.open = true;
+  for (const t of items) { const li = document.createElement("li"); li.className = t.status; li.textContent = t.text; ul.appendChild(li); }
+}
+function plan(ev) {
+  const d = div("msg perm"); d.id = "perm-" + ev.id;
+  d.innerHTML = "<div class='q'>Ready to start on this plan?</div><div class='plan bot'></div><textarea rows='2' placeholder='To keep planning, say what should change (optional)'></textarea><div class='row'></div>";
+  d.querySelector(".plan").innerHTML = md(ev.plan);
+  const b = (label, allow, answer, main) => { const x = document.createElement("button"); x.className = "btn" + (main ? " main" : ""); x.textContent = label;
+    x.onclick = () => { ws.send(JSON.stringify({ type: "perm", id: ev.id, allow, answer: answer ?? d.querySelector("textarea").value })); d.remove(); }; d.querySelector(".row").appendChild(x); };
+  b("Approve, ask before commands", true, "ask", true); b("Approve, ask for risky commands", true, "risky"); b("Keep planning", false);
+  add(d); feed.scrollTop = feed.scrollHeight;
+}
+async function refreshSettings() {
+  st = await (await fetch("/api/state")).json();
+  $("#model").value = st.model; $("#effort").value = st.effort; $("#mode").value = st.mode; $("#mode").classList.toggle("warn", st.mode === "never"); fitBar(); showSpend();
+}
+function filterChats() {
+  const q = $("#search").value.trim().toLowerCase(); let head = null, shown = 0;
+  const close = () => { if (head) head.hidden = !shown; };
+  for (const el of $("#list").children) {
+    if (el.classList.contains("grp")) { close(); head = el; shown = 0; continue; }
+    el.style.display = !q || el.querySelector(".t").textContent.toLowerCase().includes(q) ? "" : "none"; if (!el.style.display) shown++;
+  }
+  close();
+}
+$("#search").oninput = filterChats;
+$("#search").onkeydown = (e) => { if (e.key === "Escape") { e.target.value = ""; filterChats(); input.focus(); } };
+// -- commands: a running one offers "Run in background" when opened; background ones are listed above the message box
+let shells = {};
+function shellState(ev) {
+  const step = tools[ev.id];
+  if (step) {
+    let b = step.querySelector(".bgbtn");
+    if (ev.status === "running" && !ev.bg) {
+      if (!b) { b = document.createElement("button"); b.className = "bgbtn"; b.textContent = "Run in background"; b.title = "Let this command carry on by itself so Claude can continue";
+        b.onclick = () => { if (ws?.readyState === 1) ws.send(JSON.stringify({ type: "background", id: ev.id })); }; step.querySelector("summary").after(b); }
+    } else b?.remove();
+    if (ev.bg) { step.classList.toggle("ok", ev.status !== "failed"); step.classList.toggle("bad", ev.status === "failed"); }
+  }
+  if (!ev.bg) return;
+  let c = shells[ev.id];
+  if (!c) {
+    c = shells[ev.id] = { el: div("sh", "<div class='shrow'><span class='dot'></span><code></code><span class='shs'></span></div><pre hidden></pre>") };
+    const row = c.el.querySelector(".shrow"), btn = (cls, label, run) => { const x = document.createElement("button"); x.className = cls; x.textContent = label; x.onclick = run; row.appendChild(x); return x; };
+    c.out = btn("shout", "Output", () => { const p = c.el.querySelector("pre"); p.hidden = !p.hidden; c.out.textContent = p.hidden ? "Output" : "Hide"; readShell(ev.id); });
+    c.stop = btn("shstop", "Stop", () => ws.send(JSON.stringify({ type: "stop_shell", id: ev.id })));
+    c.gone = btn("shgone", "Dismiss", () => { c.el.remove(); delete shells[ev.id]; shellCount(); });
+    $("#shells > div").appendChild(c.el);
+  }
+  c.status = ev.status; c.el.className = "sh " + ev.status; const code = c.el.querySelector("code"); code.textContent = code.title = ev.command;
+  c.el.querySelector(".shs").textContent = { running: "Running", completed: "Done", failed: "Failed", stopped: "Stopped" }[ev.status] || ev.status;
+  c.stop.hidden = ev.status !== "running" || !ev.stoppable; c.gone.hidden = ev.status === "running";
+  if (!c.el.querySelector("pre").hidden) readShell(ev.id);
+  shellCount();
+}
+function shellCount() {
+  const all = Object.values(shells), run = all.filter((c) => c.status === "running").length, box = $("#shells");
+  box.hidden = !all.length; box.querySelector("summary").textContent = "Background commands \u00b7 " + (run ? run + " running" : "none running");
+}
+function clearShells() { shells = {}; $("#shells > div").innerHTML = ""; shellCount(); }
+async function readShell(id) {
+  const c = shells[id]; if (!c) return; const p = c.el.querySelector("pre"); if (p.hidden) return;
+  try { const r = await (await fetch("/api/shell?id=" + encodeURIComponent(id))).json(); const end = p.scrollHeight - p.scrollTop - p.clientHeight < 30; p.textContent = r.text || "No output yet."; if (end) p.scrollTop = p.scrollHeight; } catch (e) {}
+}
+setInterval(() => { for (const [id, c] of Object.entries(shells)) if (c.status === "running") readShell(id); }, 2000);
 function escapeHtml(s) { return String(s).replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
 function welcome() {
   const hr = new Date().getHours(), h = div("hero");
@@ -2127,7 +2513,7 @@ async function loadList() {
     it.append(t, x); box.appendChild(it);
     const o = document.createElement("option"); o.value = s.id; o.textContent = s.title; menu.appendChild(o);
   }
-  markList();
+  markList(); filterChats();
 }
 let titles = {};
 function markList() { $("#title").textContent = current ? (titles[current] || "") : ""; for (const it of document.querySelectorAll(".item")) it.classList.toggle("on", it.dataset.id === current); $("#menu").value = current || ""; }
@@ -2141,6 +2527,14 @@ function showSpend() {
   $("#spend").title = o ? "From Anthropic's cost report" + (official.asof ? ", up to " + new Date(official.asof).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "") + ". It runs a few hours behind; this app's own count is ≈ $" + (st.month || 0).toFixed(2) + "."
     : (official && official.error ? "Cost API: " + official.error + ". Showing this app's own count." : "This app's own count. Add an Admin key in Settings for the exact figure.");
   $("#costLink").onclick = (e) => { e.preventDefault(); fetch("/api/open?u=cost"); };
+  $("#spend").classList.toggle("metered", !!st.credit);
+  if (st.credit) {
+    const used = o ? official.usd : st.month || 0, pct = Math.min(100, 100 * used / st.credit);
+    const m = div("meter" + (pct >= 90 ? " hi" : pct >= 70 ? " mid" : "")); m.setAttribute("role", "meter"); m.setAttribute("aria-valuenow", Math.round(pct));
+    m.innerHTML = "<i style='width:" + pct + "%'></i>"; const left = document.createElement("div"); left.textContent = "$" + Math.max(0, st.credit - used).toFixed(2) + " left of $" + st.credit;
+    $("#spend").append(m, left);
+    $("#spend").title += " The meter counts the calendar month; your credit renews on your billing date, so check the Console for the real balance.";
+  }
 }
 function editSpend() {
   const s = $("#spend"); s.title = "";
@@ -2177,6 +2571,7 @@ function settingsList() {
     pick("model", "Model", st.models), pick("effort", "Effort", st.efforts), pick("mode", "Approvals", st.modes),
   ];
   if (st.awakeOk) out.push(pick("awake", "Sleep", st.awakeModes), { key: "awake_lid", label: "Awake with the lid closed", now: st.awakeLid, choices: [{ id: false, name: "Off" }, { id: true, name: "On (asks for your password once)" }] });
+  out.push({ key: "credit", label: "Monthly credit meter", now: st.credit, choices: [{ id: 0, name: "Off" }, { id: 100, name: "$100 (Max)" }, { id: 200, name: "$200 (Ultra)" }, { id: 500, name: "$500 (largest Team)" }] });
   out.push({ key: "steps", label: "Claude's steps", now: st.steps, choices: [{ id: "collapse", name: "Folded into one line" }, { id: "show", name: "Show every step" }] });
   return out;
 }
@@ -2187,7 +2582,7 @@ function openMenu(path = "") {
     menuRows = item.choices.map((c) => ({ name: c.name, value: c.path, on: c.id === item.now, run: () => choose(item, c.id) })); }
   else { menuPath = ""; menuSel = 0;
     menuRows = settingsList().map((x) => ({ name: x.label, value: x.choices.find((c) => c.id === x.now)?.name || "", more: true, run: () => openMenu(x.key) }))
-      .concat({ name: "API keys…", value: st.hasKey ? "Saved" : "Not set", more: true, run: () => { closeMenu(); openSettings(); } }); }
+      .concat({ name: "Export this chat", value: "", run: () => { closeMenu(); ws.send(JSON.stringify({ type: "export" })); } }, { name: "API keys…", value: st.hasKey ? "Saved" : "Not set", more: true, run: () => { closeMenu(); openSettings(); } }); }
   drawMenu(item ? item.label : "Settings", item ? "Enter to choose · Esc to go back" : "↑↓ to move · Enter to choose · Esc to close");
 }
 function drawMenu(title, hint) {
@@ -2211,6 +2606,7 @@ async function choose(item, id) {
   if (id === item.now) return;
   await saveCfg({ [item.key]: id });
   if (item.key === "steps") return location.reload();
+  showSpend();
   $("#model").value = st.model; $("#effort").value = st.effort; $("#mode").value = st.mode; $("#mode").classList.toggle("warn", st.mode === "never"); fitBar(); showAwake(st.awakeNow);
   if (st.awakeErr) add(div("msg err", escapeHtml(st.awakeErr)));
 }
@@ -2226,8 +2622,10 @@ $("#cfg").addEventListener("keydown", (e) => {
 addEventListener("mousedown", (e) => { if (menuPath !== null && !e.target.closest("#cfg, #folder")) hideMenu(); });
 $("#folder").onclick = () => openMenu("folder");
 const MENU_COMMANDS = { config: "", model: "model", effort: "effort", permissions: "mode", folder: "folder" };
-const LOCAL_COMMANDS = [["config", "Settings menu"], ["model", "Choose the model"], ["effort", "Choose the effort"], ["permissions", "Choose when to ask before commands"], ["folder", "Change the project folder"]].map(([name, desc]) => ({ name, desc, hint: "" }));
-function menuCommand(text) { const m = /^\/([a-z]+)\s*$/.exec(text.trim()); if (!m || !Object.hasOwn(MENU_COMMANDS, m[1])) return false; input.value = ""; grow(); openMenu(MENU_COMMANDS[m[1]]); return true; }
+const ACTIONS = { plan: () => choose(settingsList().find((x) => x.key === "mode"), "plan"), export: () => ws.send(JSON.stringify({ type: "export" })) };
+const LOCAL_COMMANDS = [["plan", "Plan first: change nothing until you approve"], ["export", "Save this chat as Markdown in Downloads"], ["config", "Settings menu"], ["model", "Choose the model"], ["effort", "Choose the effort"], ["permissions", "Choose when to ask before commands"], ["folder", "Change the project folder"]].map(([name, desc]) => ({ name, desc, hint: "" }));
+function menuCommand(text) { const m = /^\/([a-z]+)\s*$/.exec(text.trim()); if (!m || !isLocal(m[1])) return false; input.value = ""; grow(); $("#cmds").classList.remove("on"); if (Object.hasOwn(ACTIONS, m[1])) ACTIONS[m[1]](); else openMenu(MENU_COMMANDS[m[1]]); return true; }
+function isLocal(n) { return Object.hasOwn(MENU_COMMANDS, n) || Object.hasOwn(ACTIONS, n); }
 function showFolder() {
   const f = st.folder.replace(/^\/Users\/[^/]+/, "~"), name = f.replace(/\/+$/, "").split("/").pop();
   $("#folder").textContent = "\u200e" + f + "\u200e";  /* the marks keep "~/" in front in this cut-from-the-left box */
