@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.0
+
+- While Claude works, Enter sends a message that reaches Claude after the current step; Cmd+Enter sends it once Claude finishes; Esc stops
+- Fixed: agents still working could be marked done and cleared; cleared agents can be shown again
+- Fixed: a chat now opens at its latest message
+
 ## 1.1.0
 
 - Run a command in the background while it's running, so Claude carries on in the same conversation

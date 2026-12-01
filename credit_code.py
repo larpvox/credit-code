@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "Credit Code"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 HOME = Path.home()
 DATA = HOME / ".credit-code"
@@ -41,6 +41,7 @@ MODES = {"ask": "Ask before commands", "risky": "Ask for risky commands", "never
 # command and edit comes here, can_use_tool: edits allowed, commands by the mode.)
 SDK_MODE = {"ask": "default", "risky": "default", "never": "bypassPermissions", "plan": "plan"}
 AGENT_TOOLS = ("Agent", "Task")
+ASYNC_AGENT = "Async agent launched"  # (an agent's call answered at once: it is still working)
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 CREDITS = (0, 100, 200, 500)  # the monthly API credit the meter counts against, in dollars (0: no meter)
 NO_ASK_TOOLS = {"Agent", "Task", "TaskOutput", "TaskStop", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "Edit", "Write", "MultiEdit", "NotebookEdit", "TodoWrite", "Read", "Glob", "Grep", "LS"}
@@ -562,14 +563,17 @@ def estimate(cfg, calls):
     return total
 
 
+NOT_TYPED = ("<", "[Request interrupted")  # (Claude Code's own notes among the messages)
+
+
 def is_prompt(sm):
     """A message the person typed (not a tool's result, not the CLI's own <…> notes)."""
     if sm.type != "user":
         return False
     c = (sm.message or {}).get("content")
     if isinstance(c, str):
-        return not c.startswith("<")
-    return isinstance(c, list) and any(b.get("type") == "text" and not b.get("text", "").startswith("<") for b in c) \
+        return not c.startswith(NOT_TYPED)
+    return isinstance(c, list) and any(b.get("type") == "text" and not b.get("text", "").startswith(NOT_TYPED) for b in c) \
         and not any(b.get("type") == "tool_result" for b in c)
 
 
@@ -577,7 +581,15 @@ def prompt_text(sm):
     c = (sm.message or {}).get("content")
     if isinstance(c, str):
         return c
-    return "\n".join(b.get("text", "") for b in c if b.get("type") == "text" and not b.get("text", "").startswith("<"))
+    return "\n".join(b.get("text", "") for b in c if b.get("type") == "text" and not b.get("text", "").startswith(NOT_TYPED))
+
+
+def is_queued(e):
+    """A saved message that the user sent while Claude was working."""
+    a = e.get("attachment") or {}
+    p = a.get("prompt")
+    return e.get("type") == "attachment" and a.get("type") == "queued_command" and a.get("commandMode") == "prompt" \
+        and isinstance(p, str) and bool(p) and not p.startswith("<") and not e.get("isMeta") and not a.get("isMeta")
 
 
 def history(sid, folder):
@@ -599,6 +611,9 @@ def history(sid, folder):
         for e in chain:
             if e.get("isCompactSummary"):
                 part.append(SimpleNamespace(type="compact", uuid=e.get("uuid"), message=None, parent_tool_use_id=None))
+            elif is_queued(e):
+                part.append(SimpleNamespace(type="queued", uuid=e.get("uuid"), parent_tool_use_id=None, ts=e.get("timestamp"),
+                                            message={"content": e["attachment"].get("prompt")}))
             elif ss._is_visible_message(e):
                 sm = ss._to_session_message(e)
                 try:
@@ -644,6 +659,12 @@ class Chat:
         self.bg_agents = set()      # those started in the background (their call returns at once)
         self.agent_types = ["general-purpose", "Explore", "Plan"]
         self.shells = {}            # this chat's commands: the Bash call's id -> its state
+        self.steers = {}            # sent while Claude works, for its next step: uuid -> {text, fresh}
+        self.later = []             # waiting for Claude to finish: [{id, text}]
+        self.sent = None            # set once the message being answered has reached Claude Code
+        self.halted = False         # this turn was stopped or failed: waiting messages go back to the box
+        self.between = False        # a reply has ended, and a message sent during it is about to start the next
+        self.bg = False             # Claude is working on a turn of its own
         self.restart_due = False    # a settings change waiting for background commands to end
         self.todos = Todos()
 
@@ -745,6 +766,96 @@ class Chat:
         except OSError:
             return ""
 
+    # -- messages sent while Claude works, as Claude Code takes them
+    def queued(self):
+        return {"type": "queue", "items": [{"id": k, "text": v["text"], "when": "next"} for k, v in self.steers.items()]
+                + [{"id": m["id"], "text": m["text"], "when": "later"} for m in self.later]}
+
+    async def steer(self, uid):
+        """To Claude Code now, marked "next": it reaches Claude once the command or step under way has finished,
+        before Claude's next move, without stopping anything."""
+        if self.sent:
+            await self.sent.wait()
+        m = self.steers.get(uid)
+        if not m or not self.client:
+            return
+
+        async def one():
+            yield {"type": "user", "message": {"role": "user", "content": m["text"]}, "parent_tool_use_id": None,
+                   "priority": "next", "uuid": uid}
+        try:
+            await self.client.query(one())
+        except Exception as ex:
+            self.later.insert(0, {"id": uid, "text": self.steers.pop(uid, m)["text"]})
+            await self.emit({"type": "error", "message": f"Couldn't send that yet, so it waits for Claude to finish: {ex}"}, keep=False)
+            await self.emit(self.queued(), keep=False)
+
+    async def picked_up(self, uid):
+        """Claude has a message that was sent during its work: it joins the chat here."""
+        m = self.steers.pop(uid)
+        self.between = False
+        await self.emit({"type": "user", "text": m["text"], "ts": now_iso(), "queued": not m["fresh"]})
+        await self.emit(self.queued(), keep=False)
+
+    async def withdraw(self, uid):
+        """Take a waiting message back, if Claude doesn't have it yet. True if it's gone."""
+        if uid not in self.steers:
+            return False
+        if self.client and (not self.sent or self.sent.is_set()):
+            try:
+                r = await asyncio.wait_for(self.client._query._send_control_request(
+                    {"subtype": "cancel_async_message", "message_uuid": uid}), 10)
+                if (r or {}).get("cancelled") is False:
+                    return False
+            except Exception:
+                return False
+        return self.steers.pop(uid, None) is not None
+
+    async def unqueue(self, uid):
+        before = len(self.later)
+        self.later = [m for m in self.later if m["id"] != uid]
+        if len(self.later) == before and uid in self.steers and not await self.withdraw(uid):
+            await self.emit({"type": "note", "text": "Claude already has that message."}, keep=False)
+        await self.emit(self.queued(), keep=False)
+        if self.between and not self.steers:
+            await self.finish_turn()
+
+    async def give_back(self):
+        """Waiting messages back to the box (except any Claude turns out to have already)."""
+        texts = []
+        for uid, m in list(self.steers.items()):
+            if await self.withdraw(uid):
+                texts.append(m["text"])
+        texts += [m["text"] for m in self.later]
+        self.steers, self.later = {}, []
+        await self.emit(self.queued(), keep=False)
+        if texts:
+            await self.emit({"type": "returned", "text": "\n\n".join(texts)}, keep=False)
+
+    async def after_turn(self):
+        """Claude has finished: the next waiting message goes, unless the turn was stopped or failed."""
+        if self.busy:
+            return
+        if self.halted:
+            await self.give_back()
+        elif self.later:
+            m = self.later.pop(0)
+            await self.emit(self.queued(), keep=False)
+            if re.fullmatch(r"/clear\s*", m["text"]):
+                await self.new_chat()
+            else:
+                await self.send(m["text"])
+
+    async def finish_turn(self):
+        self.between = False
+        if self.turn_done:
+            self.turn_done.set()
+        if self.bg:
+            self.bg = False
+            await self.set_busy(False)
+            await self.emit({"type": "sessions"}, keep=False)
+            await self.after_turn()
+
     # -- the SDK
     async def can_use_tool(self, name, inp, ctx):
         from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
@@ -824,6 +935,7 @@ class Chat:
             add_dirs=[str(UPLOADS)],
             max_buffer_size=64 * 1024 * 1024,  # (an image read back is one message: the 1 MB default fails on screenshots)
             include_partial_messages=True,
+            extra_args={"replay-user-messages": None},  # (says when Claude takes a message sent during its work)
             resume=self.fork["from"] if self.fork else self.session_id,
             resume_session_at=self.fork["at"] if self.fork else None,
             resume_drops_turn=self.fork["drops"] if self.fork and self.fork.get("drops") else None,
@@ -845,6 +957,7 @@ class Chat:
         self.client = None
         self.last_total = None      # the connection's running total; None until its first reply
         self.restart_due = False
+        self.between = False
         for b_id, c in list(self.shells.items()):
             if c["status"] == "running":
                 c["status"] = "stopped"
@@ -912,8 +1025,15 @@ class Chat:
             await self.client.connect()
         self.reader = asyncio.create_task(self._read(self.client))
 
-    async def send(self, text):
+    async def send(self, text, when="next"):
         if self.busy:
+            uid = str(uuid.uuid4())
+            if when == "later" or text.startswith("/"):  # (a command runs between turns)
+                self.later.append({"id": uid, "text": text})
+            else:
+                self.steers[uid] = {"text": text, "fresh": False}
+                asyncio.create_task(self.steer(uid))
+            await self.emit(self.queued(), keep=False)
             return
         if not self.cfg.get("api_key"):
             await self.emit({"type": "error", "message": "Add your API key in Settings first."}, keep=False)
@@ -924,6 +1044,8 @@ class Chat:
         if self.restart_due and not self.background():
             await self.close_client()
         await self.emit({"type": "user", "text": text, "ts": now_iso()})
+        self.halted = False
+        self.sent = asyncio.Event()
         await self.set_busy(True)
         self.task = asyncio.create_task(self._run(text))
 
@@ -968,8 +1090,10 @@ class Chat:
             if not self.commands:
                 await self.load_commands()
             await self.client.query(text)
+            self.sent.set()
             await self.turn_done.wait()
         except asyncio.CancelledError:
+            self.halted = True
             await self.emit({"type": "note", "text": "Stopped."})
             await self.close_client()
         except Exception as ex:
@@ -978,39 +1102,46 @@ class Chat:
             for fut, _ in list(self.pending.values()):
                 if not fut.done():
                     fut.set_result((False, False))
+            if self.sent:
+                self.sent.set()
             await self.set_busy(False)
             await self.emit({"type": "sessions"}, keep=False)
+            await self.after_turn()
 
     async def _read(self, client):
         """Everything Claude Code sends, for as long as it runs: replies to messages, and between them the agents
         working in the background and Claude's own turns when one of them finishes."""
         from claude_agent_sdk import AssistantMessage, ResultMessage, StreamEvent
-        bg = False
+        self.bg = False
         try:
             async for m in client.receive_messages():
-                if not self.busy and isinstance(m, (AssistantMessage, StreamEvent)) and not m.parent_tool_use_id:
-                    bg = True  # (Claude picking up on its own: an agent in the background has finished)
-                    self.turn_tokens = []
-                    await self.set_busy(True)
+                if isinstance(m, (AssistantMessage, StreamEvent)) and not m.parent_tool_use_id:
+                    self.between = False
+                    if not self.busy:
+                        self.bg = True  # (Claude picking up on its own: an agent in the background has finished)
+                        self.halted = False
+                        self.sent = None
+                        self.turn_tokens = []
+                        await self.set_busy(True)
                 await self.handle_msg(m)
                 if isinstance(m, ResultMessage):
-                    if self.turn_done:
-                        self.turn_done.set()
-                    if bg:
-                        bg = False
-                        await self.set_busy(False)
-                        await self.emit({"type": "sessions"}, keep=False)
+                    for waiting in self.steers.values():
+                        waiting["fresh"] = True
+                    if self.steers and not self.halted:
+                        self.between = True  # (it starts the next turn: not finished yet)
+                    else:
+                        await self.finish_turn()
+                    if self.client is not client:
+                        return
         except asyncio.CancelledError:
             raise
         except Exception as ex:
             if self.client is client:
                 await self.turn_error(ex)
-                if self.turn_done:
-                    self.turn_done.set()
-                if bg:
-                    await self.set_busy(False)
+                await self.finish_turn()
 
     async def turn_error(self, ex):
+        self.halted = True
         text = str(ex)
         if type(ex).__name__ == "CLINotFoundError":
             text = CLI_HELP
@@ -1070,6 +1201,9 @@ class Chat:
                             self.bg_agents.add(b.id)
                         await self.emit(ev)
         elif isinstance(m, UserMessage):
+            if m.uuid in self.steers and not m.parent_tool_use_id:
+                await self.picked_up(m.uuid)
+                return
             if not isinstance(m.content, list):
                 return
             if m.parent_tool_use_id:
@@ -1084,6 +1218,8 @@ class Chat:
                     items = self.todos.result(b.tool_use_id, result_text(b.content), bool(b.is_error))
                     if items is not None:
                         await self.emit({"type": "todos", "items": items})
+                    if b.tool_use_id in self.agents and not b.is_error and result_text(b.content).lstrip().startswith(ASYNC_AGENT):
+                        self.bg_agents.add(b.tool_use_id)
                     if b.tool_use_id in self.agents and b.tool_use_id not in self.bg_agents:
                         await self.emit({"type": "agent_done", "agent": b.tool_use_id, "status": "failed" if b.is_error else "completed",
                                          "summary": short(agent_report(result_text(b.content)), 6000)})
@@ -1145,12 +1281,18 @@ class Chat:
             print(f"{time.strftime('%Y-%m-%d %H:%M')} reply cost {delta:.4f} (total_cost_usd {m.total_cost_usd}) month {self.cfg['spend'][mk]:.4f}", flush=True)
             msg = {"type": "done", "cost": round(max(0.0, delta), 4), "month": self.cfg["spend"][mk], "session": self.session_id, "cached": cached, "ts": now_iso()}
             if m.is_error:
+                self.halted = True
                 msg["error"] = "; ".join(m.errors or []) or (m.result or m.subtype)
             await self.emit(msg)
             await self.context_meter()
 
     async def stop(self):
         if not self.busy:
+            return
+        self.halted = True
+        await self.give_back()
+        if self.between:
+            await self.finish_turn()
             return
         try:
             if self.client:
@@ -1211,6 +1353,9 @@ class Chat:
                 continue
             msg = sm.message or {}
             content = msg.get("content")
+            if sm.type == "queued":
+                out.append({"type": "user", "text": content, "ts": getattr(sm, "ts", None), "queued": True})
+                continue
             if sm.type == "assistant":
                 reply_ts = getattr(sm, "ts", None) or reply_ts
             if sm.type == "user":
@@ -1226,6 +1371,10 @@ class Chat:
                             if items is not None:
                                 out.append({"type": "todos", "items": items})
                             if b.get("tool_use_id") in agents:
+                                if result_text(b.get("content")).lstrip().startswith(ASYNC_AGENT):
+                                    for e in out:
+                                        if e["type"] == "agent_start" and e["agent"] == b.get("tool_use_id"):
+                                            e["bg"] = True
                                 next(e for e in reversed(out) if e["type"] == "tool_result")["full"] = short(agent_report(result_text(b.get("content"))), 6000)
             elif sm.type == "assistant" and isinstance(content, list):
                 for b in content:
@@ -1419,7 +1568,7 @@ def make_app(chat):
             "credit": c.get("credit", 0),
             "recent": [f for f in c.get("recent", []) if Path(f).is_dir()],
             "month": c.get("spend", {}).get(month_key(), 0.0), "session": chat.session_id, "busy": chat.busy, "ctx": chat.ctx, "agentTypes": chat.agent_types,
-            "steps": c.get("steps", "collapse"), "hiddenAgents": c.get("hidden_agents", []),
+            "steps": c.get("steps", "collapse"), "hiddenAgents": [a for a in c.get("hidden_agents", []) if a not in chat.running],
             "awakeOk": Awake.supported(), "awake": c.get("awake", "off"), "awakeModes": list(AWAKE_MODES.items()), "awakeLid": bool(c.get("awake_lid")),
             "awakeNow": {"on": bool(chat.awake.caf), "lid": chat.awake.lid}, "awakeErr": chat.__dict__.pop("awake_err", None),
         })
@@ -1479,7 +1628,10 @@ def make_app(chat):
                 chat.awake_err, chat.awake.failed = chat.awake.failed, None
         if isinstance(body.get("hide_agents"), list):  # (finished agents taken off the Agents panel)
             ids = [str(x) for x in body["hide_agents"] if isinstance(x, str) and len(x) < 100]
+            ids = [x for x in ids if x not in chat.running]  # (one still working stays on the list)
             c["hidden_agents"] = (c.get("hidden_agents", []) + [x for x in ids if x not in c.get("hidden_agents", [])])[-3000:]
+        if body.get("unhide_agents"):
+            c["hidden_agents"] = []
         if "spend_set" in body:  # (the month's count set by hand; replies add to it from here)
             try:
                 v = round(max(0.0, float(body["spend_set"])), 4)
@@ -1570,6 +1722,7 @@ def make_app(chat):
             await ws.send_json(ev)
         await ws.send_json({"type": "replay", "on": False})
         await ws.send_json({"type": "busy", "busy": chat.busy})
+        await ws.send_json(chat.queued())
         for _, ev in chat.pending.values():
             await ws.send_json(ev)
         async for msg in ws:
@@ -1581,7 +1734,9 @@ def make_app(chat):
                 continue
             t = m.get("type")
             if t == "send" and m.get("text", "").strip():
-                await chat.send(m["text"].strip())
+                await chat.send(m["text"].strip(), "later" if m.get("when") == "later" else "next")
+            elif t == "unqueue" and m.get("id"):
+                await chat.unqueue(m["id"])
             elif t == "stop":
                 await chat.stop()
             elif t == "stop_agent" and m.get("agent"):
@@ -1970,6 +2125,10 @@ button#folder{cursor:pointer;flex-shrink:1;min-width:0}button#folder:hover{color
 .sh button,.bgbtn{border:1px solid var(--line);background:var(--panel);border-radius:6px;font:12px var(--sans);padding:2px 9px;color:var(--soft)}.sh button:hover,.bgbtn:hover{background:var(--hover);color:var(--fg)}
 .sh pre{margin:2px 0 6px;padding:8px 10px;background:var(--code);border-radius:8px;font:12px/1.5 var(--mono);max-height:160px;overflow:auto;white-space:pre-wrap}
 .bgbtn{margin:4px 0 8px 23px}
+#queue:empty{display:none}#queue{margin-bottom:8px;display:flex;flex-direction:column;gap:4px;max-height:140px;overflow:auto}
+.qm{display:flex;align-items:center;gap:8px;border:1px dashed var(--line);border-radius:10px;padding:4px 6px 4px 12px;font-size:13px;background:var(--bg)}
+.qm small{color:var(--muted);flex-shrink:0}.qm span{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.qm button{border:0;background:none;color:var(--muted);display:grid;place-items:center;padding:3px}
+#agentsShow{border:0;background:none;color:var(--muted);border-radius:6px;padding:2px 8px;font-size:12px}#agentsShow:hover{background:var(--hover);color:var(--fg)}#agentsShow[hidden]{display:none}
 </style></head>
 <body>
 <nav id="side">
@@ -1986,6 +2145,7 @@ button#folder{cursor:pointer;flex-shrink:1;min-width:0}button#folder:hover{color
     <div id="cmds"></div>
     <div id="cfg" tabindex="-1" role="menu" hidden></div>
     <button id="toBottom" hidden title="Scroll to the latest"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M6 13l6 6 6-6"/></svg></button>
+    <div id="queue"></div>
     <details id="shells" hidden open><summary></summary><div></div></details>
     <details id="todos" hidden open><summary></summary><ul></ul></details>
     <div id="box">
@@ -2000,11 +2160,11 @@ button#folder{cursor:pointer;flex-shrink:1;min-width:0}button#folder:hover{color
         <button id="send" title="Send (Enter)" aria-label="Send"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
       </div>
     </div>
-    <div id="foot">Enter to send · Shift+Enter for a new line · / for commands</div>
+    <div id="foot">Enter to send · ⌘Enter to send when Claude finishes · Shift+Enter for a new line · / for commands</div>
   </div></div>
 </main>
 <aside id="agents">
-  <header><h2>Agents</h2><button id="agentsClear" hidden title="Take finished agents off this list">Clear finished</button><button id="agentsClose" title="Close"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>
+  <header><h2>Agents</h2><button id="agentsShow" hidden title="Put cleared agents back on this list">Show cleared</button><button id="agentsClear" hidden title="Take finished agents off this list">Clear finished</button><button id="agentsClose" title="Close"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>
   <div id="anew">
     <textarea id="atask" rows="2" placeholder="Give an agent a task…"></textarea>
     <div class="row"><select id="amodel" class="pill" title="The agent's model"><option value="">Chat's model</option><option value="opus">Opus</option><option value="sonnet">Sonnet</option><option value="haiku">Haiku</option></select><select id="aeffort" class="pill" title="The agent's effort"><option value="">Chat's effort</option><option value="low">Low effort</option><option value="medium">Medium effort</option><option value="high">High effort</option><option value="xhigh">Extra high effort</option><option value="max">Max effort</option></select></div>
@@ -2177,6 +2337,7 @@ async function hideAgents(ids) {
   for (const id of ids) { agents[id]?.el.remove(); delete agents[id]; }
   if (!Object.keys(agents).length) clearAgents(); else agentsCount();
   await saveCfg({ hide_agents: ids });
+  agentsHidden();
 }
 $("#agentsClear").onclick = () => hideAgents(Object.keys(agents).filter((id) => agents[id].status !== "running"));
 function showAgents(on) { document.body.classList.toggle("agents-open", on); try { localStorage.setItem("agentsOpen", on ? "1" : ""); } catch (e) {} }
@@ -2276,16 +2437,16 @@ function handle(ev) {
     case "agent_progress": { const a = agents[ev.agent]; if (a && a.status === "running") { a.now = ev.now || ""; agentMeta(a); } break; }
     case "agent_done": agentDone(ev); break;
     case "agent_types": fillTypes(ev.list); break;
-    case "replay": replaying = ev.on; break;
+    case "replay": replaying = ev.on; if (!ev.on) toEnd(); break;
     case "awake": showAwake(ev); break;
     case "reset": clearAgents(); showTodos([]); clearShells(); stepGroup = null; liveThink = null; showCtx(null); userCount = 0; msgs.innerHTML = ""; tools = {}; live = null; liveText = ""; current = ev.session; markList(); if (!ev.session && !ev.quiet) welcome(); break;
     case "user": endLive(); { const box = div("ubox"); const d = div("msg user"); const [t, files] = splitAttach(ev.text); d.textContent = t;
-      const idx = userCount++; box.dataset.idx = idx; box.dataset.text = ev.text;
+      box.dataset.text = ev.text; if (!ev.queued) box.dataset.idx = userCount++;
       for (const f of files) { if (/\.(png|jpe?g|gif|webp)$/i.test(f)) { const i = document.createElement("img"); i.src = "/uploads/" + f.split("/uploads/")[1]; d.appendChild(i); } else { const s = div("file", ICON.file + " " + escapeHtml(f.split("/").pop())); d.appendChild(s); } }
       box.appendChild(d); const acts = div("acts"); const eb = document.createElement("button"); eb.textContent = "✎ Edit"; eb.onclick = () => editMsg(box);
       const cb = document.createElement("button"); cb.textContent = "Copy"; cb.onclick = () => navigator.clipboard?.writeText(t);
       const rw = document.createElement("button"); rw.textContent = "↺ Rewind"; rw.title = "Take the chat back to before this message"; rw.onclick = () => rewindMsg(box);
-      acts.append(cb, eb, rw); if (ev.ts) { const s = document.createElement("span"); s.className = "ts"; s.textContent = fmtTs(ev.ts); s.title = new Date(ev.ts).toLocaleString(); acts.appendChild(s); } box.appendChild(acts); add(box); } break;
+      if (ev.queued) acts.append(cb); else acts.append(cb, eb, rw); if (ev.ts) { const s = document.createElement("span"); s.className = "ts"; s.textContent = fmtTs(ev.ts); s.title = new Date(ev.ts).toLocaleString(); acts.appendChild(s); } box.appendChild(acts); add(box); } break;
     case "stamp": if (ev.ts) { const r = div("msg cost"); r.textContent = fmtTs(ev.ts); r.title = new Date(ev.ts).toLocaleString(); add(r); } break;
     case "rewound":
       if (rewoundText != null) { const [t] = splitAttach(rewoundText); input.value = t; input.focus(); grow(); rewoundText = null; }
@@ -2319,6 +2480,8 @@ function handle(ev) {
     case "plan": plan(ev); break;
     case "todos": showTodos(ev.items); break;
     case "shell": shellState(ev); break;
+    case "queue": showQueue(ev.items); break;
+    case "returned": input.value = [ev.text, input.value.trim()].filter(Boolean).join("\n\n"); grow(); updateSend(); break;
     case "settings": refreshSettings(); break;
     case "perm_done": { const p = document.getElementById("perm-" + ev.id); if (p) p.remove(); break; }
     case "done":
@@ -2327,7 +2490,7 @@ function handle(ev) {
       { const row = div("msg cost"); row.innerHTML = [ev.ts ? fmtTs(ev.ts) : "", ev.cost ? (ev.cost < 0.01 ? "under $0.01" : "$" + ev.cost.toFixed(2)) + " this reply" + (ev.cached != null ? " · " + ev.cached + "% from cache" : "") : ""].filter(Boolean).join(" · ");
         if (ev.ts) row.title = new Date(ev.ts).toLocaleString();
         const rb = document.createElement("button"); rb.className = "regen"; rb.textContent = "↻ Regenerate"; rb.title = "Ask the last message again";
-        rb.onclick = () => { const boxes = document.querySelectorAll(".ubox"); const last = boxes[boxes.length - 1]; if (last && !busy) ws.send(JSON.stringify({ type: "edit", index: +last.dataset.idx, text: last.dataset.text })); };
+        rb.onclick = () => { const boxes = document.querySelectorAll(".ubox[data-idx]"); const last = boxes[boxes.length - 1]; if (last && !busy) ws.send(JSON.stringify({ type: "edit", index: +last.dataset.idx, text: last.dataset.text })); };
         row.appendChild(rb); document.querySelectorAll(".regen").forEach((x) => x.remove()); add(row); }
       st.month = ev.month; showSpend(); loadOfficial();
       if (ev.session && ev.session !== current) { current = ev.session; }
@@ -2416,6 +2579,26 @@ async function readShell(id) {
   try { const r = await (await fetch("/api/shell?id=" + encodeURIComponent(id))).json(); const end = p.scrollHeight - p.scrollTop - p.clientHeight < 30; p.textContent = r.text || "No output yet."; if (end) p.scrollTop = p.scrollHeight; } catch (e) {}
 }
 setInterval(() => { for (const [id, c] of Object.entries(shells)) if (c.status === "running") readShell(id); }, 2000);
+// -- a chat opens at its latest message (and stays there while its pictures load, until you scroll)
+let endUntil = 0;
+function toEnd() { endUntil = Date.now() + 1500; const go = () => { if (Date.now() < endUntil) feed.scrollTop = feed.scrollHeight; }; go(); requestAnimationFrame(go); setTimeout(go, 150); setTimeout(go, 600); }
+msgs.addEventListener("load", () => { if (Date.now() < endUntil) feed.scrollTop = feed.scrollHeight; }, true);
+for (const e of ["wheel", "touchstart", "mousedown"]) feed.addEventListener(e, () => { endUntil = 0; }, { passive: true });
+function showQueue(items) {
+  const box = $("#queue"); box.innerHTML = "";
+  for (const m of items) { const row = div("qm", "<small></small><span></span><button title='Remove' aria-label='Remove'>" + ICON.x + "</button>");
+    row.querySelector("small").textContent = m.when === "next" ? "After this step" : "When Claude finishes";
+    const t = row.querySelector("span"); t.textContent = t.title = splitAttach(m.text)[0];
+    row.querySelector("button").onclick = () => ws.send(JSON.stringify({ type: "unqueue", id: m.id })); box.appendChild(row); }
+}
+function stopReply() { if (ws?.readyState === 1) ws.send(JSON.stringify({ type: "stop" })); }
+function updateSend() {
+  const stop = busy && !input.value.trim() && !attached.length;
+  sendBtn.innerHTML = stop ? ICON.stop : ICON.up; sendBtn.title = stop ? "Stop (Esc)" : busy ? "Send after this step (Enter) · when Claude finishes (\u2318Enter)" : "Send (Enter)";
+  sendBtn.setAttribute("aria-label", stop ? "Stop" : "Send"); sendBtn.classList.toggle("stop", stop);
+}
+function agentsHidden() { $("#agentsShow").hidden = !(st.hiddenAgents || []).length; }
+$("#agentsShow").onclick = async () => { await saveCfg({ unhide_agents: true }); try { localStorage.setItem("agentsOpen", "1"); } catch (e) {} location.reload(); };
 function escapeHtml(s) { return String(s).replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
 function welcome() {
   const hr = new Date().getHours(), h = div("hero");
@@ -2435,7 +2618,7 @@ function perm(ev) {
 }
 function setBusy(b) {
   busy = b; $("#astart").title = b ? "Claude is working: the agent starts when this reply ends" : "";
-  if (!b && agentQueued && ws?.readyState === 1) { ws.send(agentQueued); agentQueued = null; showQueued(); } sendBtn.innerHTML = b ? ICON.stop : ICON.up; sendBtn.title = b ? "Stop" : "Send (Enter)"; sendBtn.setAttribute("aria-label", b ? "Stop" : "Send"); sendBtn.classList.toggle("stop", b);
+  if (!b && agentQueued && ws?.readyState === 1) { ws.send(agentQueued); agentQueued = null; showQueued(); } updateSend();
   let t = document.getElementById("typing"); if (b && !t) { t = div("msg typing", "<span class='spark-spin'>" + ICON.spin + "</span><span>Working…</span>"); t.id = "typing"; msgs.appendChild(t); feed.scrollTop = feed.scrollHeight; } else if (!b && t) t.remove();
 }
 const ATTACH = "\n\nAttached files (read them with the Read tool):\n";
@@ -2450,6 +2633,7 @@ function chips() {
     const n = document.createElement("span"); n.textContent = a.name; const x = document.createElement("button"); x.innerHTML = ICON.x; x.onclick = () => { attached.splice(k, 1); chips(); };
     c.append(n, x); box.appendChild(c); });
   if (uploading) box.appendChild(div("chip", "Uploading…"));
+  updateSend();
 }
 async function attachFiles(files) {
   for (const f of files) {
@@ -2462,7 +2646,7 @@ async function attachFiles(files) {
     } catch (e) { add(div("msg err", "Couldn't attach " + escapeHtml(f.name || "file") + ": " + escapeHtml(e.message))); }
     uploading--; chips();
   }
-  if (!uploading && sendAfterUpload) { sendAfterUpload = false; send(); }
+  if (!uploading && sendAfterUpload) { const later = sendAfterUpload === "later"; sendAfterUpload = false; send(later); }
 }
 $("#attach").onclick = () => $("#file").click();
 $("#file").onchange = (e) => { attachFiles([...e.target.files]); e.target.value = ""; };
@@ -2472,15 +2656,14 @@ addEventListener("dragleave", () => { if (--dragN <= 0) { dragN = 0; document.bo
 addEventListener("dragover", (e) => e.preventDefault());
 addEventListener("drop", (e) => { e.preventDefault(); dragN = 0; document.body.classList.remove("drag"); if (e.dataTransfer?.files?.length) attachFiles([...e.dataTransfer.files]); });
 input.addEventListener("paste", (e) => { const fs = [...(e.clipboardData?.files || [])]; if (fs.length) { e.preventDefault(); attachFiles(fs); } });
-function send() {
+function send(later) {
   if (menuCommand(input.value)) return;
   if (!busy && /^\/clear\s*$/.test(input.value.trim())) { input.value = ""; grow(); ws.send(JSON.stringify({ type: "new" })); return; }
-  if (busy) { ws.send(JSON.stringify({ type: "stop" })); return; }
-  if (uploading) { sendAfterUpload = true; return; }
+  if (uploading) { sendAfterUpload = later === true ? "later" : "next"; return; }
   let text = input.value.trim(); if (!text && !attached.length) return;
   if (!text) text = "Have a look at this.";
   if (attached.length) text += ATTACH + attached.map((a) => "- " + a.path).join("\n");
-  ws.send(JSON.stringify({ type: "send", text })); input.value = ""; attached = []; chips(); grow();
+  ws.send(JSON.stringify({ type: "send", text, when: later === true ? "later" : "next" })); input.value = ""; attached = []; chips(); grow(); updateSend();
 }
 function grow() { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, innerHeight * 0.4) + "px"; }
 input.addEventListener("input", grow);
@@ -2489,10 +2672,12 @@ input.addEventListener("keydown", (e) => {
   if (open && (e.key === "ArrowDown" || e.key === "ArrowUp")) { e.preventDefault(); const n = cmdMatches().length; cmdSel = (cmdSel + (e.key === "ArrowDown" ? 1 : n - 1)) % n; cmdMenu(); return; }
   if (open && (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey))) { const c = cmdMatches()[cmdSel]; if (c && input.value.trim() !== "/" + c.name) { e.preventDefault(); pickCmd(c); return; } }
   if (open && e.key === "Escape") { $("#cmds").classList.remove("on"); return; }
-  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#cmds").classList.remove("on"); send(); }
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#cmds").classList.remove("on"); send(e.metaKey || e.ctrlKey); }
+  if (e.key === "Escape" && busy) { e.preventDefault(); stopReply(); }
 });
 input.addEventListener("input", () => { cmdSel = 0; cmdMenu(); });
-sendBtn.onclick = send;
+sendBtn.onclick = () => { if (busy && !input.value.trim() && !attached.length) stopReply(); else send(); };
+input.addEventListener("input", updateSend);
 $("#newBtn").onclick = () => ws.send(JSON.stringify({ type: "new" }));
 
 async function loadList() {
@@ -2550,7 +2735,7 @@ async function loadState() {
   st = await (await fetch("/api/state")).json();
   const m = $("#model"); m.innerHTML = ""; for (const [id, name] of st.models) { const o = document.createElement("option"); o.value = id; o.textContent = name; m.appendChild(o); }
   m.value = st.model; const ef = $("#effort"); ef.innerHTML = ""; for (const [id, name] of st.efforts) { const o = document.createElement("option"); o.value = id; o.textContent = name; ef.appendChild(o); } ef.value = st.effort; const md2 = $("#mode"); md2.innerHTML = ""; for (const [id, name] of st.modes) { const o = document.createElement("option"); o.value = id; o.textContent = name; md2.appendChild(o); } md2.value = st.mode; md2.classList.toggle("warn", st.mode === "never"); fitBar(); showFolder();
-  loadOfficial(); fillTypes(st.agentTypes); showAwake(st.awakeNow);
+  agentsHidden(); loadOfficial(); fillTypes(st.agentTypes); showAwake(st.awakeNow);
   if (!st.hasKey) openSettings();
 }
 const ruler = document.createElement("canvas").getContext("2d");

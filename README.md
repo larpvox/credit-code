@@ -67,6 +67,16 @@ That puts **Credit Code** in `~/Applications`. The installed app uses this Pytho
 | `/clear` | start a new chat |
 | `/` | see every command |
 
+### Sending while Claude works
+
+| Key | What happens |
+|---|---|
+| **Enter** | The message reaches Claude once the current command or step finishes. Nothing is stopped. |
+| **Cmd+Enter** | The message is sent when Claude has finished. Slash commands always wait for this. |
+| **Esc** | Stops the reply. Messages Claude hasn't received go back to the box. |
+
+Waiting messages are listed above the message box, where you can remove them.
+
 ### Background commands
 
 While a command runs, open its step and choose **Run in background**: Claude carries on in the same conversation. Background commands are listed above the message box, with their output and a **Stop** button. They end when you start or open another chat, change folder or quit. Claude Code may also stop one that is still running after 30 minutes.
@@ -121,7 +131,7 @@ The built app leaves out the copy of Claude Code that ships inside the SDK, and 
 ## Releasing
 
 1. Change `VERSION` in `credit_code.py` and add the version to [CHANGELOG.md](CHANGELOG.md).
-2. Publish a GitHub release tagged `v` plus that version, such as `v1.1.0`.
+2. Publish a GitHub release tagged `v` plus that version, such as `v1.2.0`.
 
 [GitHub Actions](.github/workflows/release.yml) then tests, builds for Apple silicon and Intel, checks that each built app starts, and attaches the zips to the release. A tag that does not match the version fails the build.
 

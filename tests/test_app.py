@@ -81,6 +81,32 @@ class Features(unittest.TestCase):
 
         asyncio.run(go())
 
+    def test_saved_messages_sent_during_work(self):
+        entry = {"type": "attachment", "attachment": {"type": "queued_command", "commandMode": "prompt", "prompt": "also this"}}
+        self.assertTrue(app.is_queued(entry))
+        entry["attachment"]["commandMode"] = "task-notification"
+        self.assertFalse(app.is_queued(entry))
+
+    def test_waiting_messages(self):
+        async def go():
+            chat = app.Chat()
+            chat.busy = True
+            await chat.send("later one", "later")
+            await chat.send("/compact")
+            self.assertEqual([m["when"] for m in chat.queued()["items"]], ["later", "later"])
+            seen = []
+
+            class WS:
+                async def send_json(self, ev):
+                    seen.append(ev)
+            chat.sockets.add(WS())
+            chat.busy, chat.halted = False, True
+            await chat.after_turn()
+            self.assertIn({"type": "returned", "text": "later one\n\n/compact"}, seen)
+            self.assertEqual(chat.queued()["items"], [])
+
+        asyncio.run(go())
+
     def test_export_text(self):
         text = app.chat_markdown([{"type": "user", "text": "Hi"}, {"type": "tool", "summary": "Ran: ls"}, {"type": "text", "text": "Done."}])
         for part in ("## You", "Hi", "- Ran: ls", "Done."):
