@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.1
+
+- Fixed: clicking a built-in command in the `/` list (such as `/model` or `/config`) now opens it instead of doing nothing
+- The Agents panel is tidier: each agent's steps are folded under one line, with a limited height
+- Long command hints in the `/` list are cut short instead of running off the edge
+
 ## 1.2.0
 
 - While Claude works, Enter sends a message that reaches Claude after the current step; Cmd+Enter sends it once Claude finishes; Esc stops

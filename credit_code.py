@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "Credit Code"
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 HOME = Path.home()
 DATA = HOME / ".credit-code"
@@ -2033,7 +2033,7 @@ select.pill.warn{color:var(--err)}
 #cmds{position:absolute;bottom:100%;left:24px;right:24px;margin-bottom:8px;background:var(--panel);border:1px solid var(--line);border-radius:12px;max-height:300px;overflow:auto;box-shadow:0 8px 30px rgba(0,0,0,.15);display:none;padding:4px}
 #cmds.on{display:block}
 #cmds div{padding:6px 10px;cursor:pointer;font-size:13px;display:flex;gap:12px;border-radius:8px}#cmds div.sel,#cmds div:hover{background:var(--hover)}
-#cmds b{white-space:nowrap;font:500 13px var(--mono)}#cmds span{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#cmds b{white-space:nowrap;font:500 13px var(--mono);max-width:55%;overflow:hidden;text-overflow:ellipsis;flex-shrink:0}#cmds span{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #composer .wrap{position:relative}
 #toBottom{position:absolute;bottom:100%;left:50%;transform:translateX(-50%);margin-bottom:10px;width:34px;height:34px;border-radius:50%;border:1px solid var(--line);background:var(--panel);color:var(--soft);display:grid;place-items:center;font-size:17px;line-height:1;box-shadow:0 2px 10px rgba(0,0,0,.12);z-index:5}
 .rewind{border:1px solid var(--line);border-radius:14px;padding:12px 14px;background:var(--panel);margin:8px 0 12px;font-size:14px;color:var(--soft);width:100%}
@@ -2074,7 +2074,8 @@ body.agents-open #agents{display:flex}
 .ameta{font-size:12px;color:var(--muted);padding:0 12px 9px 27px;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .acard.ok .ahead .dot{background:var(--ok);animation:none}.acard.bad .ahead .dot{background:var(--err);animation:none}.acard.stopped .ahead .dot{background:var(--muted);animation:none}
 .abody{display:none;border-top:1px solid var(--line);padding:8px 10px 10px;font-size:13px}.acard.open .abody{display:block}
-.abody .tool{font-size:12px}.abody .tool summary{padding:2px 4px}.abody .tool pre{margin-left:19px}
+.asteplist>summary{cursor:pointer;font-size:12px;color:var(--muted);margin:0 0 4px}.asteps{max-height:260px;overflow:auto}
+.abody .tool pre{max-height:120px;overflow:auto}.abody .tool{font-size:12px}.abody .tool summary{padding:2px 4px}.abody .tool pre{margin-left:19px}
 .abody .atext{color:var(--soft);margin:4px 4px 6px;white-space:pre-wrap;font-size:13px}
 .aprompt{margin:0 0 6px;color:var(--muted)}.aprompt summary{cursor:pointer;font-size:12px}.aprompt div{white-space:pre-wrap;margin:4px 0 6px;padding:6px 8px;background:var(--code);border-radius:8px;max-height:200px;overflow:auto;color:var(--soft)}
 .aresult{border-top:1px dashed var(--line);margin-top:6px;padding-top:8px;font-size:13.5px}
@@ -2345,6 +2346,7 @@ function agentMeta(a) {
   const secs = Math.round(((a.end || Date.now()) - a.start) / 1000), t = secs < 60 ? secs + "s" : secs < 3600 ? Math.floor(secs / 60) + "m " + (secs % 60) + "s" : Math.floor(secs / 3600) + "h " + Math.floor(secs % 3600 / 60) + "m";
   const showT = !a.hist || (a.startTs && a.end);
   const n = a.tools ? a.tools + (a.tools === 1 ? " step" : " steps") : "";
+  const sl = a.el.querySelector(".asteplist"); sl.hidden = !a.tools && !sl.querySelector(".atext"); sl.querySelector("summary").textContent = (n || "Notes") + (a.status === "running" ? " so far" : "");
   const st = { running: "Working", completed: "Done", failed: "Failed", stopped: "Stopped" }[a.status] || a.status;
   a.meta.textContent = [a.kind, st, a.startTs ? fmtTs(a.startTs) : "", showT ? t : null, n, a.status === "running" ? a.now : ""].filter(Boolean).join(" · ");
   if (a.startTs) a.meta.title = "Started " + a.startTs.toLocaleString() + (a.endTs ? ", finished " + a.endTs.toLocaleString() : "");
@@ -2355,7 +2357,7 @@ function agentCard(id, ev) {
   alist.querySelector(".aempty")?.remove();
   const el = div("acard"); el.id = "ag-" + id;
   el.innerHTML = "<div class='ahead'><span class='dot'></span><span class='aname'></span></div><div class='ameta'></div>" +
-    "<div class='abody'><details class='aprompt'><summary>Task it was given</summary><div></div></details><div class='asteps'></div><div class='aresult bot' hidden></div></div>";
+    "<div class='abody'><details class='aprompt'><summary>Task it was given</summary><div></div></details><details class='asteplist'><summary></summary><div class='asteps'></div></details><div class='aresult bot' hidden></div></div>";
   const a = { el, start: Date.now(), status: "running", tools: 0, now: "", steps: {}, meta: el.querySelector(".ameta"), hist: replaying };
   agents[id] = a;
   const tog = () => el.classList.toggle("open"); el.querySelector(".ahead").onclick = tog; a.meta.onclick = tog;
@@ -2804,7 +2806,7 @@ $("#cfg").addEventListener("keydown", (e) => {
   else return;
   e.preventDefault(); e.stopPropagation();
 });
-addEventListener("mousedown", (e) => { if (menuPath !== null && !e.target.closest("#cfg, #folder")) hideMenu(); });
+addEventListener("mousedown", (e) => { if (menuPath !== null && !e.target.closest("#cfg, #folder, #cmds")) hideMenu(); });
 $("#folder").onclick = () => openMenu("folder");
 const MENU_COMMANDS = { config: "", model: "model", effort: "effort", permissions: "mode", folder: "folder" };
 const ACTIONS = { plan: () => choose(settingsList().find((x) => x.key === "mode"), "plan"), export: () => ws.send(JSON.stringify({ type: "export" })) };
