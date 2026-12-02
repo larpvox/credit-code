@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.2
+
+- Fixed: a step said "Ran: ..." while its command was still running. It now says "Running: ..." until it finishes, and "Running in background: ..." for a command sent to the background. Reading, editing and searching steps work the same way
+
 ## 1.2.1
 
 - Fixed: clicking a built-in command in the `/` list (such as `/model` or `/config`) now opens it instead of doing nothing

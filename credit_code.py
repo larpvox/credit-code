@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "Credit Code"
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 
 HOME = Path.home()
 DATA = HOME / ".credit-code"
@@ -2473,9 +2473,10 @@ function handle(ev) {
       endLive();
       const d = document.createElement("details"); d.className = "tool"; const s = document.createElement("summary"); s.innerHTML = "<span class='dot'></span><span class='tx'></span>"; s.querySelector(".tx").textContent = ev.summary; s.title = ev.summary; d.appendChild(s);
       if (ev.diff) showDiff(d, ev);
-      tools[ev.id] = d; add(d); break; }
+      d.dataset.done = ev.summary; tools[ev.id] = d; setTool(d, replaying ? "done" : "running"); add(d); break; }
     case "tool_result": {
-      const d = tools[ev.id]; if (!d) break; d.classList.add(ev.error ? "bad" : "ok"); refreshGroup(d.closest(".steps"));
+      const d = tools[ev.id]; if (!d) break; d.classList.add(ev.error ? "bad" : "ok");
+      setTool(d, shells[ev.id]?.status === "running" ? "bg" : "done"); refreshGroup(d.closest(".steps"));
       if (ev.images?.length) { d.classList.add("pic"); d.querySelector("summary .tx").insertAdjacentHTML("afterend", "<span class='ptag'>🖼 " + (ev.images.length > 1 ? ev.images.length + " pictures" : "picture") + "</span>"); const row = div("thumbs"); for (const u of ev.images) { const im = document.createElement("img"); im.src = u; im.loading = "lazy"; im.title = "Click to view"; im.onclick = () => viewImage(u); row.appendChild(im); } d.appendChild(row); d.open = true; refreshGroup(d.closest(".steps")); }
       if (ev.preview && (ev.error || !d.querySelector(".diff"))) { const p = document.createElement("pre"); p.textContent = ev.preview; d.appendChild(p); } break; }
     case "perm": perm(ev); break;
@@ -2543,6 +2544,14 @@ function filterChats() {
 }
 $("#search").oninput = filterChats;
 $("#search").onkeydown = (e) => { if (e.key === "Escape") { e.target.value = ""; filterChats(); input.focus(); } };
+// A step reads "Running: ..." until it has finished, then "Ran: ..." (a command sent to the background keeps saying so while it runs)
+const PENDING = [["Ran: ", "Running: "], ["Read web page: ", "Reading web page: "], ["Searched the web: ", "Searching the web: "], ["Searched: ", "Searching: "], ["Looked at ", "Looking at "], ["Read ", "Reading "], ["Wrote ", "Writing "], ["Edited ", "Editing "]];
+function setTool(d, state) {
+  const done = d.dataset.done || "", p = PENDING.find(([a]) => done.startsWith(a));
+  const text = state === "done" || !p ? done : state === "bg" ? (p[0] === "Ran: " ? "Running in background: " : p[1]) + done.slice(p[0].length) : p[1] + done.slice(p[0].length);
+  const tx = d.querySelector("summary .tx"); if (tx) { tx.textContent = text; tx.parentElement.title = text; }
+  d.classList.toggle("running", state !== "done");
+}
 // -- commands: a running one offers "Run in background" when opened; background ones are listed above the message box
 let shells = {};
 function shellState(ev) {
@@ -2553,7 +2562,7 @@ function shellState(ev) {
       if (!b) { b = document.createElement("button"); b.className = "bgbtn"; b.textContent = "Run in background"; b.title = "Let this command carry on by itself so Claude can continue";
         b.onclick = () => { if (ws?.readyState === 1) ws.send(JSON.stringify({ type: "background", id: ev.id })); }; step.querySelector("summary").after(b); }
     } else b?.remove();
-    if (ev.bg) { step.classList.toggle("ok", ev.status !== "failed"); step.classList.toggle("bad", ev.status === "failed"); }
+    if (ev.bg) { step.classList.toggle("ok", ev.status !== "failed"); step.classList.toggle("bad", ev.status === "failed"); if (step.classList.contains("ok") || step.classList.contains("bad")) setTool(step, ev.status === "running" ? "bg" : "done"); }
   }
   if (!ev.bg) return;
   let c = shells[ev.id];
