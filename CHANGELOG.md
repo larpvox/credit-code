@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.4
+
+- Fixed: a single thought showed as two "Thinking" lines, one inside the other
+
 ## 1.2.3
 
 - Messages waiting for Claude now show in one bar above the message box, with **Send now**, **Edit** and **Cancel** buttons

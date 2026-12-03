@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "Credit Code"
-VERSION = "1.2.3"
+VERSION = "1.2.4"
 
 HOME = Path.home()
 DATA = HOME / ".credit-code"
@@ -2394,9 +2394,13 @@ function refreshGroup(g) {
 function add(el) {
   if (st.steps !== "show" && isStep(el)) {
     if (!stepGroup || !stepGroup.isConnected) {
+      // (a thought on its own is its own line: folding it would say "Thinking" twice. Another step folds the two.)
+      const t = $("#typing"), prev = t ? t.previousElementSibling : msgs.lastElementChild;
+      const lone = prev?.classList.contains("think") ? prev : null;
+      if (!lone && el.classList.contains("think")) { el.open = false; return addRaw(el); }
       stepGroup = document.createElement("details"); stepGroup.className = "steps";
       stepGroup.innerHTML = "<summary><span class='dot'></span><span class='scount'></span><span class='slast'></span></summary><div class='sitems'></div>";
-      addRaw(stepGroup);
+      if (lone) { msgs.insertBefore(stepGroup, lone); stepGroup.querySelector(".sitems").appendChild(lone); } else addRaw(stepGroup);
     }
     stepGroup.querySelector(".sitems").appendChild(el); refreshGroup(stepGroup); if (atBottom()) feed.scrollTop = feed.scrollHeight; return el;
   }
