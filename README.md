@@ -75,11 +75,15 @@ That puts **Credit Code** in `~/Applications`. The installed app uses this Pytho
 | **Cmd+Enter** | The message is sent when Claude has finished. Slash commands always wait for this. |
 | **Esc** | Stops the reply. Messages Claude hasn't received go back to the box. |
 
-Waiting messages are listed above the message box, where you can remove them.
+Waiting messages show above the message box, each with three buttons:
+
+- **Send now** (↵): a running command or agent moves to the background and carries on, so Claude reads your message straight away. If there is nothing to move, or the message is a slash command, Claude's reply is interrupted and your message goes next.
+- **Edit** (pencil): takes the message back into the box.
+- **Cancel** (×): removes it.
 
 ### Background commands
 
-While a command runs, open its step and choose **Run in background**: Claude carries on in the same conversation. Background commands are listed above the message box, with their output and a **Stop** button. They end when you start or open another chat, change folder or quit. Claude Code may also stop one that is still running after 30 minutes.
+While a command runs, open its step and choose **Run in background**: Claude carries on in the same conversation. Background commands are listed in the **Agents** panel, with their output and a **Stop** button. They end when you start or open another chat, change folder or quit. Claude Code may also stop one that is still running after 30 minutes.
 
 ### Approval modes
 

@@ -107,6 +107,40 @@ class Features(unittest.TestCase):
 
         asyncio.run(go())
 
+    def test_queued_message_cancel_and_edit(self):
+        async def go():
+            chat, seen = app.Chat(), []
+
+            class WS:
+                async def send_json(self, ev):
+                    seen.append(ev)
+            chat.sockets.add(WS())
+            chat.busy = True
+            await chat.send("one", "later")
+            await chat.send("two", "later")
+            first, second = [m["id"] for m in chat.queued()["items"]]
+            await chat.unqueue(first)
+            self.assertNotIn("edit_queued", [e["type"] for e in seen])
+            await chat.unqueue(second, edit=True)
+            self.assertIn({"type": "edit_queued", "text": "two"}, seen)
+            self.assertEqual(chat.queued()["items"], [])
+
+        asyncio.run(go())
+
+    def test_send_now_goes_first_and_the_rest_wait(self):
+        async def go():
+            chat, sent = app.Chat(), []
+
+            async def send(text, when="next"):
+                sent.append(text)
+            chat.later = [{"id": "x", "text": "still waiting"}]
+            chat.jump, chat.halted, chat.send = ["now"], True, send
+            await chat.after_turn()
+            self.assertEqual(sent, ["now"])
+            self.assertEqual([m["text"] for m in chat.later], ["still waiting"])
+
+        asyncio.run(go())
+
     def test_export_text(self):
         text = app.chat_markdown([{"type": "user", "text": "Hi"}, {"type": "tool", "summary": "Ran: ls"}, {"type": "text", "text": "Done."}])
         for part in ("## You", "Hi", "- Ran: ls", "Done."):

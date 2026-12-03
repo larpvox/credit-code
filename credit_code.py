@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "Credit Code"
-VERSION = "1.2.2"
+VERSION = "1.2.3"
 
 HOME = Path.home()
 DATA = HOME / ".credit-code"
@@ -664,6 +664,7 @@ class Chat:
         self.sent = None            # set once the message being answered has reached Claude Code
         self.halted = False         # this turn was stopped or failed: waiting messages go back to the box
         self.between = False        # a reply has ended, and a message sent during it is about to start the next
+        self.jump = None            # "send now": messages to send once the interrupted reply has ended
         self.bg = False             # Claude is working on a turn of its own
         self.restart_due = False    # a settings change waiting for background commands to end
         self.todos = Todos()
@@ -739,11 +740,20 @@ class Chat:
         if not c or c["bg"] or c["status"] != "running" or not self.client:
             return
         try:
-            r = await asyncio.wait_for(self.client._query._send_control_request({"subtype": "background_tasks", "tool_use_id": b_id}), 10)
-            if (r or {}).get("backgrounded") is False:
+            if not await self.background_call(b_id):
                 await self.emit({"type": "note", "text": "That command can't move yet. Try again in a moment."}, keep=False)
         except Exception as ex:
             await self.emit({"type": "error", "message": f"Couldn't move that command to the background: {ex}"}, keep=False)
+
+    async def background_call(self, tool_id):
+        """Asks Claude Code to move a running call to the background. False if it can't."""
+        r = await asyncio.wait_for(self.client._query._send_control_request({"subtype": "background_tasks", "tool_use_id": tool_id}), 10)
+        return (r or {}).get("backgrounded") is not False
+
+    def foreground(self):
+        """The calls Claude is waiting on that can carry on by themselves: commands and agents."""
+        return [i for i, c in self.shells.items() if c["status"] == "running" and not c["bg"]] \
+            + [i for i in self.running if i not in self.bg_agents]
 
     async def stop_shell(self, b_id):
         c = self.shells.get(b_id)
@@ -811,14 +821,65 @@ class Chat:
                 return False
         return self.steers.pop(uid, None) is not None
 
-    async def unqueue(self, uid):
-        before = len(self.later)
+    def waiting(self, uid):
+        """A queued message's text, or None once it has gone."""
+        m = self.steers.get(uid) or next((m for m in self.later if m["id"] == uid), None)
+        return m and m["text"]
+
+    async def unqueue(self, uid, edit=False):
+        """A queued message cancelled, or (edit) taken back into the message box."""
+        text, before = self.waiting(uid), len(self.later)
         self.later = [m for m in self.later if m["id"] != uid]
         if len(self.later) == before and uid in self.steers and not await self.withdraw(uid):
             await self.emit({"type": "note", "text": "Claude already has that message."}, keep=False)
+            text = None
         await self.emit(self.queued(), keep=False)
+        if edit and text is not None:
+            await self.emit({"type": "edit_queued", "text": text}, keep=False)
         if self.between and not self.steers:
             await self.finish_turn()
+
+    async def send_now(self, uid):
+        """A queued message sent now. A running command or agent moves to the background and carries on, so Claude
+        reads the message straight away. With nothing to move (or for a / command, which runs between replies),
+        Claude's reply is interrupted and the message goes next."""
+        if self.sent:
+            await self.sent.wait()
+        text = self.waiting(uid)
+        if text is None or not self.busy or not self.client:
+            return
+        move = self.foreground()
+        if move and not self.pending and not text.startswith("/"):
+            if uid not in self.steers:
+                self.later = [m for m in self.later if m["id"] != uid]
+                self.steers[uid] = {"text": text, "fresh": False}
+                await self.emit(self.queued(), keep=False)
+                await self.steer(uid)  # (there before the call returns)
+            try:
+                if all([await self.background_call(i) for i in move]):
+                    return
+            except Exception:
+                pass
+            if self.waiting(uid) is None:
+                return
+        if uid in self.steers:
+            if not await self.withdraw(uid):
+                await self.emit({"type": "note", "text": "Claude already has that message."}, keep=False)
+                await self.emit(self.queued(), keep=False)
+                return
+        else:
+            self.later = [m for m in self.later if m["id"] != uid]
+        others = []
+        for k, v in list(self.steers.items()):
+            if await self.withdraw(k):
+                others.append(v["text"])
+        self.jump = [text, *others]
+        await self.emit(self.queued(), keep=False)
+        if not self.busy:
+            await self.after_turn()
+            return
+        self.halted = True
+        await self.interrupt()
 
     async def give_back(self):
         """Waiting messages back to the box (except any Claude turns out to have already)."""
@@ -826,8 +887,8 @@ class Chat:
         for uid, m in list(self.steers.items()):
             if await self.withdraw(uid):
                 texts.append(m["text"])
-        texts += [m["text"] for m in self.later]
-        self.steers, self.later = {}, []
+        texts = (self.jump or []) + texts + [m["text"] for m in self.later]
+        self.steers, self.later, self.jump = {}, [], None
         await self.emit(self.queued(), keep=False)
         if texts:
             await self.emit({"type": "returned", "text": "\n\n".join(texts)}, keep=False)
@@ -836,7 +897,16 @@ class Chat:
         """Claude has finished: the next waiting message goes, unless the turn was stopped or failed."""
         if self.busy:
             return
-        if self.halted:
+        if self.jump:
+            first, *rest = self.jump
+            self.jump, self.halted = None, False
+            if re.fullmatch(r"/clear\s*", first):
+                await self.new_chat()
+                return
+            await self.send(first)
+            for text in rest:  # (sent during the same work as before: for its next step)
+                await self.send(text)
+        elif self.halted:
             await self.give_back()
         elif self.later:
             m = self.later.pop(0)
@@ -1281,8 +1351,11 @@ class Chat:
             print(f"{time.strftime('%Y-%m-%d %H:%M')} reply cost {delta:.4f} (total_cost_usd {m.total_cost_usd}) month {self.cfg['spend'][mk]:.4f}", flush=True)
             msg = {"type": "done", "cost": round(max(0.0, delta), 4), "month": self.cfg["spend"][mk], "session": self.session_id, "cached": cached, "ts": now_iso()}
             if m.is_error:
-                self.halted = True
-                msg["error"] = "; ".join(m.errors or []) or (m.result or m.subtype)
+                if self.halted:  # (stopped here: not a problem to report)
+                    await self.emit({"type": "note", "text": "Interrupted to send your message." if self.jump else "Stopped."})
+                else:
+                    self.halted = True
+                    msg["error"] = "; ".join(m.errors or []) or (m.result or m.subtype)
             await self.emit(msg)
             await self.context_meter()
 
@@ -1291,6 +1364,10 @@ class Chat:
             return
         self.halted = True
         await self.give_back()
+        await self.interrupt()
+
+    async def interrupt(self):
+        """Claude's reply ended where it is."""
         if self.between:
             await self.finish_turn()
             return
@@ -1736,7 +1813,9 @@ def make_app(chat):
             if t == "send" and m.get("text", "").strip():
                 await chat.send(m["text"].strip(), "later" if m.get("when") == "later" else "next")
             elif t == "unqueue" and m.get("id"):
-                await chat.unqueue(m["id"])
+                await chat.unqueue(m["id"], bool(m.get("edit")))
+            elif t == "send_now" and m.get("id"):
+                await chat.send_now(m["id"])
             elif t == "stop":
                 await chat.stop()
             elif t == "stop_agent" and m.get("agent"):
@@ -2064,7 +2143,7 @@ body.agents-open #agents{display:flex}
 .aqueued{font-size:12px;color:var(--muted);margin-top:6px}.aqueued a{color:var(--muted)}
 #anew textarea{width:100%;border:0;background:none;resize:vertical;font:inherit;font-size:14px;color:var(--fg);outline:none;min-height:40px}
 #anew .row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.abranch{font-size:12px;color:var(--muted);display:flex;align-items:center;gap:4px;cursor:pointer}#anew .sp{flex:1}#anew .btn{padding:4px 12px;font-size:13px}
-#alist{flex:1;overflow:auto;padding:0 12px 16px}
+#ascroll{flex:1;min-height:0;overflow:auto;padding:0 12px 16px}
 .aempty{color:var(--muted);font-size:13px;margin:8px 4px}
 .acard{background:var(--panel);border:1px solid var(--line);border-radius:12px;margin:0 0 8px;overflow:hidden}
 .acard.flash{box-shadow:0 0 0 2px var(--accent)}
@@ -2119,16 +2198,19 @@ button#folder{cursor:pointer;flex-shrink:1;min-width:0}button#folder:hover{color
 .perm .plan{max-height:46vh;overflow:auto;margin-bottom:12px}.perm textarea{width:100%;margin-bottom:10px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);font:14px var(--sans);resize:vertical;outline:0}
 .meter{height:5px;border-radius:99px;background:var(--line);margin:3px 0;overflow:hidden}.meter i{display:block;height:100%;background:var(--accent)}.meter.mid i{background:var(--amber)}.meter.hi i{background:var(--err)}
 #side footer #spend.metered{white-space:normal}
-#shells{background:var(--side);border:1px solid var(--line);border-radius:12px;margin-bottom:8px;padding:6px 12px;font-size:13px}#shells[hidden]{display:none}
-#shells summary{cursor:pointer;color:var(--muted)}#shells>div{max-height:240px;overflow:auto}
-.sh .shrow{display:flex;align-items:center;gap:8px;padding:3px 0}.sh code{flex:1;min-width:0;font:12px var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.sh .shs{color:var(--muted);font-size:12px}.sh.completed .dot{background:var(--ok);animation:none}.sh.failed .dot{background:var(--err);animation:none}.sh.stopped .dot{animation:none}
+#shells{margin-bottom:6px;font-size:13px}#shells[hidden]{display:none}
+#shells>summary{cursor:pointer;color:var(--muted);font-size:12px;margin:0 4px 6px}
+.sh{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:8px 10px 8px 12px;margin:0 0 8px}
+.sh .shrow,.sh .shfoot{display:flex;align-items:center;gap:8px}.sh code{flex:1;min-width:0;font:12px var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sh .shfoot{margin:4px 0 0 15px;gap:6px}.sh .shs{flex:1;color:var(--muted);font-size:12px}.sh .shfoot button[hidden]{display:none}
+.sh button.shgone{border:0;background:none;color:var(--muted);display:grid;place-items:center;padding:1px 4px}.sh button.shgone[hidden]{display:none}.sh.completed .dot{background:var(--ok);animation:none}.sh.failed .dot{background:var(--err);animation:none}.sh.stopped .dot{animation:none}
 .sh button,.bgbtn{border:1px solid var(--line);background:var(--panel);border-radius:6px;font:12px var(--sans);padding:2px 9px;color:var(--soft)}.sh button:hover,.bgbtn:hover{background:var(--hover);color:var(--fg)}
-.sh pre{margin:2px 0 6px;padding:8px 10px;background:var(--code);border-radius:8px;font:12px/1.5 var(--mono);max-height:160px;overflow:auto;white-space:pre-wrap}
+.sh pre{margin:8px 0 0;padding:8px 10px;background:var(--code);border-radius:8px;font:12px/1.5 var(--mono);max-height:200px;overflow:auto;white-space:pre-wrap}
 .bgbtn{margin:4px 0 8px 23px}
-#queue:empty{display:none}#queue{margin-bottom:8px;display:flex;flex-direction:column;gap:4px;max-height:140px;overflow:auto}
-.qm{display:flex;align-items:center;gap:8px;border:1px dashed var(--line);border-radius:10px;padding:4px 6px 4px 12px;font-size:13px;background:var(--bg)}
-.qm small{color:var(--muted);flex-shrink:0}.qm span{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.qm button{border:0;background:none;color:var(--muted);display:grid;place-items:center;padding:3px}
+#queue:empty{display:none}#queue{margin-bottom:8px;max-height:156px;overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:5px 8px 5px 16px}
+.qm{display:flex;align-items:center;gap:8px;font-size:13.5px;min-height:34px}
+.qm b{font-weight:500;flex-shrink:0}.qm.more b{visibility:hidden}.qm span{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;color:var(--muted)}
+.qm button{border:0;background:none;color:var(--muted);display:grid;place-items:center;width:30px;height:30px;border-radius:8px;flex-shrink:0;padding:0}.qm button:hover{background:var(--hover);color:var(--fg)}
 #agentsShow{border:0;background:none;color:var(--muted);border-radius:6px;padding:2px 8px;font-size:12px}#agentsShow:hover{background:var(--hover);color:var(--fg)}#agentsShow[hidden]{display:none}
 </style></head>
 <body>
@@ -2147,7 +2229,6 @@ button#folder{cursor:pointer;flex-shrink:1;min-width:0}button#folder:hover{color
     <div id="cfg" tabindex="-1" role="menu" hidden></div>
     <button id="toBottom" hidden title="Scroll to the latest"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M6 13l6 6 6-6"/></svg></button>
     <div id="queue"></div>
-    <details id="shells" hidden open><summary></summary><div></div></details>
     <details id="todos" hidden open><summary></summary><ul></ul></details>
     <div id="box">
       <div id="chips"></div>
@@ -2171,7 +2252,10 @@ button#folder{cursor:pointer;flex-shrink:1;min-width:0}button#folder:hover{color
     <div class="row"><select id="amodel" class="pill" title="The agent's model"><option value="">Chat's model</option><option value="opus">Opus</option><option value="sonnet">Sonnet</option><option value="haiku">Haiku</option></select><select id="aeffort" class="pill" title="The agent's effort"><option value="">Chat's effort</option><option value="low">Low effort</option><option value="medium">Medium effort</option><option value="high">High effort</option><option value="xhigh">Extra high effort</option><option value="max">Max effort</option></select></div>
     <div class="row"><select id="atype" class="pill" title="Kind of agent"></select><label class="abranch" title="The agent works on its own copy of the repo, on its own branch; Claude merges it back when it's done"><input type="checkbox" id="abranch"> Own branch</label><span class="sp"></span><button id="astart" class="btn main">Start agent</button></div>
   </div>
-  <div id="alist"><p class="aempty">When Claude splits work among agents, each shows up here as it runs. You can also start one yourself.</p></div>
+  <div id="ascroll">
+    <details id="shells" hidden open><summary></summary><div></div></details>
+    <div id="alist"><p class="aempty">When Claude splits work among agents, each shows up here as it runs. You can also start one yourself.</p></div>
+  </div>
 </aside>
 <dialog id="settings"><form method="dialog" id="setForm">
   <h3 style="margin-top:0">Settings</h3>
@@ -2201,7 +2285,7 @@ button#folder{cursor:pointer;flex-shrink:1;min-width:0}button#folder:hover{color
 </form></dialog>
 <script>
 const $ = (s) => document.querySelector(s);
-const ICON = {x: '<svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>', up: '<svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg>', stop: '<svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none"/></svg>', file: '<svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>', mark: '<svg class="ic" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M8 9l3 3-3 3M13 15h4"/></svg>', spin: '<svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 1-9 9"/></svg>'};
+const ICON = {now: '<svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 5v5a4 4 0 0 1-4 4H5M10 9l-5 5 5 5"/></svg>', pen: '<svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4z"/></svg>', x: '<svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>', up: '<svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg>', stop: '<svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none"/></svg>', file: '<svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>', mark: '<svg class="ic" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M8 9l3 3-3 3M13 15h4"/></svg>', spin: '<svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 1-9 9"/></svg>'};
 const msgs = $("#msgs"), feed = $("#feed"), input = $("#input"), sendBtn = $("#send");
 let userCount = 0, liveThink = null, thinkText = "", commands = [], cmdSel = 0;
 function showCtx(c) {
@@ -2323,24 +2407,24 @@ function addRaw(el) { if (!el.classList.contains("hero")) msgs.querySelector(".h
 function div(cls, html) { const d = document.createElement("div"); d.className = cls; if (html != null) d.innerHTML = html; return d; }
 function endLive() { if (live && !liveText) live.remove(); live = null; liveText = ""; }
 
-// -- agents
-let agents = {};
+// -- agents, and commands running in the background
+let agents = {}, shells = {};
 const alist = $("#alist");
 function agentsCount() {
-  const all = Object.values(agents), run = all.filter((a) => a.status === "running").length;
+  const all = [...Object.values(agents), ...Object.values(shells)], run = all.filter((a) => a.status === "running").length;
   $("#agentsN").textContent = all.length ? (run ? run + " running" : all.length) : "";
   $("#agentsBtn .spark-spin").hidden = !run;
   $("#agentsClear").hidden = !all.some((a) => a.status !== "running");
 }
-// Finished agents taken off the list stay off it (kept in the app's settings), in this chat and when it's reopened.
+// Finished agents and commands taken off the list stay off it (kept in the app's settings), in this chat and when it's reopened.
 async function hideAgents(ids) {
   if (!ids.length) return;
-  for (const id of ids) { agents[id]?.el.remove(); delete agents[id]; }
-  if (!Object.keys(agents).length) clearAgents(); else agentsCount();
+  for (const id of ids) { agents[id]?.el.remove(); delete agents[id]; shells[id]?.el.remove(); delete shells[id]; }
+  if (!Object.keys(agents).length) clearAgents(); shellCount();
   await saveCfg({ hide_agents: ids });
   agentsHidden();
 }
-$("#agentsClear").onclick = () => hideAgents(Object.keys(agents).filter((id) => agents[id].status !== "running"));
+$("#agentsClear").onclick = () => hideAgents([...Object.entries(agents), ...Object.entries(shells)].filter(([, a]) => a.status !== "running").map(([id]) => id));
 function showAgents(on) { document.body.classList.toggle("agents-open", on); try { localStorage.setItem("agentsOpen", on ? "1" : ""); } catch (e) {} }
 function agentMeta(a) {
   const secs = Math.round(((a.end || Date.now()) - a.start) / 1000), t = secs < 60 ? secs + "s" : secs < 3600 ? Math.floor(secs / 60) + "m " + (secs % 60) + "s" : Math.floor(secs / 3600) + "h " + Math.floor(secs % 3600 / 60) + "m";
@@ -2484,6 +2568,7 @@ function handle(ev) {
     case "todos": showTodos(ev.items); break;
     case "shell": shellState(ev); break;
     case "queue": showQueue(ev.items); break;
+    case "edit_queued": editQueued(ev.text); break;
     case "returned": input.value = [ev.text, input.value.trim()].filter(Boolean).join("\n\n"); grow(); updateSend(); break;
     case "settings": refreshSettings(); break;
     case "perm_done": { const p = document.getElementById("perm-" + ev.id); if (p) p.remove(); break; }
@@ -2552,8 +2637,7 @@ function setTool(d, state) {
   const tx = d.querySelector("summary .tx"); if (tx) { tx.textContent = text; tx.parentElement.title = text; }
   d.classList.toggle("running", state !== "done");
 }
-// -- commands: a running one offers "Run in background" when opened; background ones are listed above the message box
-let shells = {};
+// -- commands: a running one offers "Run in background" when opened; background ones are listed in the Agents panel
 function shellState(ev) {
   const step = tools[ev.id];
   if (step) {
@@ -2562,16 +2646,17 @@ function shellState(ev) {
       if (!b) { b = document.createElement("button"); b.className = "bgbtn"; b.textContent = "Run in background"; b.title = "Let this command carry on by itself so Claude can continue";
         b.onclick = () => { if (ws?.readyState === 1) ws.send(JSON.stringify({ type: "background", id: ev.id })); }; step.querySelector("summary").after(b); }
     } else b?.remove();
-    if (ev.bg) { step.classList.toggle("ok", ev.status !== "failed"); step.classList.toggle("bad", ev.status === "failed"); if (step.classList.contains("ok") || step.classList.contains("bad")) setTool(step, ev.status === "running" ? "bg" : "done"); }
+    if (ev.bg) { step.classList.toggle("ok", ev.status !== "failed"); step.classList.toggle("bad", ev.status === "failed"); if (step.classList.contains("ok") || step.classList.contains("bad")) setTool(step, ev.status === "running" ? "bg" : "done"); refreshGroup(step.closest(".steps")); }
   }
-  if (!ev.bg) return;
+  if (!ev.bg || (st.hiddenAgents || []).includes(ev.id)) return;
   let c = shells[ev.id];
   if (!c) {
-    c = shells[ev.id] = { el: div("sh", "<div class='shrow'><span class='dot'></span><code></code><span class='shs'></span></div><pre hidden></pre>") };
-    const row = c.el.querySelector(".shrow"), btn = (cls, label, run) => { const x = document.createElement("button"); x.className = cls; x.textContent = label; x.onclick = run; row.appendChild(x); return x; };
-    c.out = btn("shout", "Output", () => { const p = c.el.querySelector("pre"); p.hidden = !p.hidden; c.out.textContent = p.hidden ? "Output" : "Hide"; readShell(ev.id); });
-    c.stop = btn("shstop", "Stop", () => ws.send(JSON.stringify({ type: "stop_shell", id: ev.id })));
-    c.gone = btn("shgone", "Dismiss", () => { c.el.remove(); delete shells[ev.id]; shellCount(); });
+    c = shells[ev.id] = { el: div("sh", "<div class='shrow'><span class='dot'></span><code></code></div><div class='shfoot'><span class='shs'></span></div><pre hidden></pre>") };
+    const btn = (row, cls, label, run) => { const x = document.createElement("button"); x.className = cls; x.innerHTML = label; x.onclick = run; c.el.querySelector(row).appendChild(x); return x; };
+    c.out = btn(".shfoot", "shout", "Output", () => { const p = c.el.querySelector("pre"); p.hidden = !p.hidden; c.out.textContent = p.hidden ? "Output" : "Hide"; readShell(ev.id); });
+    c.stop = btn(".shfoot", "shstop", "Stop", () => ws.send(JSON.stringify({ type: "stop_shell", id: ev.id })));
+    c.gone = btn(".shrow", "shgone", ICON.x, () => hideAgents([ev.id])); c.gone.title = "Take it off this list";
+    if (!replaying && ev.status === "running") showAgents(true);
     $("#shells > div").appendChild(c.el);
   }
   c.status = ev.status; c.el.className = "sh " + ev.status; const code = c.el.querySelector("code"); code.textContent = code.title = ev.command;
@@ -2583,6 +2668,7 @@ function shellState(ev) {
 function shellCount() {
   const all = Object.values(shells), run = all.filter((c) => c.status === "running").length, box = $("#shells");
   box.hidden = !all.length; box.querySelector("summary").textContent = "Background commands \u00b7 " + (run ? run + " running" : "none running");
+  agentsCount();
 }
 function clearShells() { shells = {}; $("#shells > div").innerHTML = ""; shellCount(); }
 async function readShell(id) {
@@ -2595,12 +2681,26 @@ let endUntil = 0;
 function toEnd() { endUntil = Date.now() + 1500; const go = () => { if (Date.now() < endUntil) feed.scrollTop = feed.scrollHeight; }; go(); requestAnimationFrame(go); setTimeout(go, 150); setTimeout(go, 600); }
 msgs.addEventListener("load", () => { if (Date.now() < endUntil) feed.scrollTop = feed.scrollHeight; }, true);
 for (const e of ["wheel", "touchstart", "mousedown"]) feed.addEventListener(e, () => { endUntil = 0; }, { passive: true });
+// -- messages waiting for Claude: send one now, edit it or cancel it
 function showQueue(items) {
   const box = $("#queue"); box.innerHTML = "";
-  for (const m of items) { const row = div("qm", "<small></small><span></span><button title='Remove' aria-label='Remove'>" + ICON.x + "</button>");
-    row.querySelector("small").textContent = m.when === "next" ? "After this step" : "When Claude finishes";
-    const t = row.querySelector("span"); t.textContent = t.title = splitAttach(m.text)[0];
-    row.querySelector("button").onclick = () => ws.send(JSON.stringify({ type: "unqueue", id: m.id })); box.appendChild(row); }
+  items.forEach((m, k) => {
+    const row = div("qm" + (k ? " more" : ""), "<b></b><span></span>");
+    row.querySelector("b").textContent = items.length + (items.length === 1 ? " message queued" : " messages queued");
+    const t = row.querySelector("span"), when = m.when === "next" ? "Goes after this step" : "Goes when Claude finishes";
+    t.textContent = splitAttach(m.text)[0]; t.title = when + "\n\n" + t.textContent; row.querySelector("b").title = when;
+    const btn = (icon, label, tip, msg) => { const x = document.createElement("button"); x.innerHTML = icon; x.title = tip; x.setAttribute("aria-label", label);
+      x.onclick = () => { if (ws?.readyState === 1) ws.send(JSON.stringify({ ...msg, id: m.id })); }; row.appendChild(x); };
+    btn(ICON.now, "Send now", "Send now (a running command moves to the background; otherwise Claude's reply is interrupted)", { type: "send_now" });
+    btn(ICON.pen, "Edit", "Edit", { type: "unqueue", edit: true });
+    btn(ICON.x, "Cancel", "Cancel", { type: "unqueue" });
+    box.appendChild(row);
+  });
+}
+function editQueued(text) {  // back into the message box, its files with it
+  const [t, files] = splitAttach(text);
+  for (const f of files) attached.push({ path: f, name: f.split("/").pop(), url: "/uploads/" + f.split("/uploads/")[1], image: /\.(png|jpe?g|gif|webp)$/i.test(f) });
+  input.value = [t, input.value.trim()].filter(Boolean).join("\n\n"); chips(); grow(); updateSend(); input.focus();
 }
 function stopReply() { if (ws?.readyState === 1) ws.send(JSON.stringify({ type: "stop" })); }
 function updateSend() {

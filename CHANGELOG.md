@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.3
+
+- Messages waiting for Claude now show in one bar above the message box, with **Send now**, **Edit** and **Cancel** buttons
+- Background commands moved into the **Agents** panel, which opens when one starts and counts it as running. **Clear finished** removes finished commands too
+- Stopping a reply now says "Stopped." instead of showing an internal error
+- Fixed: the folded steps line still said "Ran: ..." after a running command moved to the background
+
 ## 1.2.2
 
 - Fixed: a step said "Ran: ..." while its command was still running. It now says "Running: ..." until it finishes, and "Running in background: ..." for a command sent to the background. Reading, editing and searching steps work the same way
