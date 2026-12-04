@@ -141,6 +141,55 @@ class Features(unittest.TestCase):
 
         asyncio.run(go())
 
+    def test_a_working_chat_carries_on_while_another_is_open(self):
+        async def go():
+            seen = []
+
+            class WS:
+                async def send_json(self, ev):
+                    seen.append(ev)
+            first = app.Chat()
+            hub = first.hub
+            hub.sockets.add(WS())
+            first.session_id = "one"
+            await first.emit({"type": "user", "text": "Build it"})
+            await first.emit({"type": "tool", "id": "t1", "summary": "Ran: make"})
+            await first.set_busy(True)
+            await first.emit({"type": "delta", "text": "Half a "}, keep=False)
+            await hub.new()
+            second = hub.shown
+            self.assertIsNot(second, first)
+            self.assertEqual([(c.ref(), c.state()) for c in hub.listed()], [("one", "working")])
+            self.assertEqual(first.title(), "Build it")
+            del seen[:]
+            await first.emit({"type": "delta", "text": "reply"}, keep=False)
+            await first.emit({"type": "returned", "text": "never sent"}, keep=False)
+            self.assertEqual(seen, [])  # (nothing of it reaches the window while another chat is open)
+            asked = asyncio.create_task(first.can_use_tool("Bash", {"command": "ls"}, None))
+            while not first.pending:
+                await asyncio.sleep(0)
+            self.assertEqual(first.state(), "asking")
+            del seen[:]
+            await hub.open("one")
+            self.assertIs(hub.shown, first)
+            self.assertNotIn(second, hub.chats)  # (an empty chat left behind is simply gone)
+            self.assertIn({"type": "delta", "text": "Half a reply"}, seen)
+            self.assertIn({"type": "tool", "id": "t1", "summary": "Ran: make", "running": True}, seen)
+            self.assertIn({"type": "busy", "busy": True}, seen)
+            self.assertIn({"type": "returned", "text": "never sent"}, seen)
+            self.assertIn("perm", [e["type"] for e in seen])
+            next(iter(first.pending.values()))[0].set_result((True, False))
+            await asked
+            await hub.new()
+            await first.set_busy(False)
+            self.assertEqual(first.state(), "unread")
+            await hub.open("one")
+            self.assertEqual(first.state(), "")
+            await hub.new()
+            self.assertNotIn(first, hub.chats)
+
+        asyncio.run(go())
+
     def test_export_text(self):
         text = app.chat_markdown([{"type": "user", "text": "Hi"}, {"type": "tool", "summary": "Ran: ls"}, {"type": "text", "text": "Done."}])
         for part in ("## You", "Hi", "- Ran: ls", "Done."):

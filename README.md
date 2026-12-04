@@ -21,6 +21,7 @@ This is an unofficial, independent project. It is not made, endorsed or supporte
 - Plan first, then approve: nothing changes until you do
 - Edits shown as colored diffs, and Claude's to-do list as it works
 - Search chats, and export one to Markdown
+- Run several chats at once: switch away while Claude works, and it carries on
 - Send a running command to the background, and watch or stop background commands
 - Keep the Mac awake while Claude works, if you want
 
@@ -67,6 +68,10 @@ That puts **Credit Code** in `~/Applications`. The installed app uses this Pytho
 | `/clear` | start a new chat |
 | `/` | see every command |
 
+### Several chats at once
+
+Open another chat, or start a new one, while Claude is working: the first one carries on. In the list of chats, a pulsing dot means a chat is working, an amber dot that it is waiting for your answer, and a green dot that it finished while you were elsewhere. Each chat keeps its own project folder. Each one that is working uses credits, and chats in the same folder can change the same files.
+
 ### Sending while Claude works
 
 | Key | What happens |
@@ -83,7 +88,7 @@ Waiting messages show above the message box, each with three buttons:
 
 ### Background commands
 
-While a command runs, open its step and choose **Run in background**: Claude carries on in the same conversation. Background commands are listed in the **Agents** panel, with their output and a **Stop** button. They end when you start or open another chat, change folder or quit. Claude Code may also stop one that is still running after 30 minutes.
+While a command runs, open its step and choose **Run in background**: Claude carries on in the same conversation. Background commands are listed in the **Agents** panel, with their output and a **Stop** button. They keep running when you switch chats, and end when you delete their chat or quit. Claude Code may also stop one that is still running after 30 minutes.
 
 ### Approval modes
 

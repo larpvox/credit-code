@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.0
+
+- Switch chats, or start a new one, while Claude is still working: each chat carries on by itself
+- The list of chats marks those working, those waiting for your answer and those that finished while you were elsewhere
+- Changing the project folder no longer waits for the current reply
+
 ## 1.2.4
 
 - Fixed: a single thought showed as two "Thinking" lines, one inside the other

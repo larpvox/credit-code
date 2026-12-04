@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "Credit Code"
-VERSION = "1.2.4"
+VERSION = "1.3.0"
 
 HOME = Path.home()
 DATA = HOME / ".credit-code"
@@ -41,6 +41,7 @@ MODES = {"ask": "Ask before commands", "risky": "Ask for risky commands", "never
 # command and edit comes here, can_use_tool: edits allowed, commands by the mode.)
 SDK_MODE = {"ask": "default", "risky": "default", "never": "bypassPermissions", "plan": "plan"}
 AGENT_TOOLS = ("Agent", "Task")
+ATTACH = "\n\nAttached files (read them with the Read tool):\n"  # (as the window writes it)
 ASYNC_AGENT = "Async agent launched"  # (an agent's call answered at once: it is still working)
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 CREDITS = (0, 100, 200, 500)  # the monthly API credit the meter counts against, in dollars (0: no meter)
@@ -630,34 +631,205 @@ def history(sid, folder):
     return out
 
 
-class Chat:
-    def __init__(self):
+QUIET_CLOSE = 60  # a chat out of view with nothing left to do keeps its Claude Code this long (a follow-up of Claude's own may come)
+
+
+class Hub:
+    """What the chats share (settings, windows, the sleep blocker) and which one is on screen. A chat that is still
+    working, or has something to show, stays open while another is looked at."""
+    def __init__(self, first=None):
         self.cfg = load_config()
+        self.sockets = set()
+        self.awake = Awake()
+        self.commands = []          # slash commands: [{name, desc, hint}]
+        self.agent_types = ["general-purpose", "Explore", "Plan"]
+        self.warned = False
+        self.token = None
+        self.lock = asyncio.Lock()  # (one message to the windows at a time, so a switch of chats can't mix two)
+        self.chats = []             # the open ones
+        self.shown = first or Chat(self)
+        if first:
+            self.chats.append(first)
+
+    def find(self, ref):
+        return next((c for c in self.chats if c.ref() == ref), None)
+
+    def running(self):
+        """The agents working in any chat."""
+        return set().union(*[c.running for c in self.chats])
+
+    def update_awake(self):
+        mode = self.cfg.get("awake", "off")
+        working = any(c.busy or c.running or c.background() for c in self.chats)
+        before = (bool(self.awake.caf), self.awake.lid)
+        self.awake.set(mode == "open" or (mode == "working" and working), self.cfg.get("awake_lid", False))
+        return before != (bool(self.awake.caf), self.awake.lid)
+
+    async def write(self, ev):
+        dead = []
+        for ws in list(self.sockets):
+            try:
+                await ws.send_json(ev)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.sockets.discard(ws)
+
+    async def broadcast(self, ev):
+        async with self.lock:
+            await self.write(ev)
+
+    async def activity(self):
+        """A chat started, finished or wants an answer: the list of chats shows it."""
+        await self.broadcast({"type": "activity", "month": self.cfg.get("spend", {}).get(month_key(), 0.0)})
+
+    async def replay(self, send):
+        """The shown chat as it stands, to a window."""
+        c = self.shown
+        ref = c.ref() if c.log or c.busy else None
+        await send({"type": "reset", "session": ref, "quiet": bool(ref)})
+        await send({"type": "replay", "on": True})
+        done = {ev.get("id") for ev in c.log if ev.get("type") == "tool_result"}
+        for ev in c.log:
+            if ev.get("type") == "tool" and ev.get("id") not in done and (c.busy or ev.get("id") in c.running):
+                ev = dict(ev, running=True)
+            elif ev.get("type") == "agent_start" and ev.get("agent") in c.running:
+                ev = dict(ev, live=True)
+            await send(ev)
+        await send({"type": "replay", "on": False})
+        if c.partial_think:
+            await send({"type": "think_delta", "text": c.partial_think})
+        if c.partial:
+            await send({"type": "delta", "text": c.partial})
+        await send({"type": "busy", "busy": c.busy})
+        await send(c.queued())
+        if c.ctx:
+            await send({"type": "context", **c.ctx})
+        await send({"type": "spend", "month": self.cfg.get("spend", {}).get(month_key(), 0.0)})
+        for _, ev in list(c.pending.values()):
+            await send(ev)
+
+    async def show(self, chat):
+        old = self.shown
+        if chat not in self.chats:
+            self.chats.append(chat)
+        async with self.lock:
+            self.shown = chat
+            chat.unread, chat.quiet_since = False, None
+            await self.replay(self.write)
+            returned, chat.returned = chat.returned, None
+            if returned:  # (messages that never went, handed back now that their chat is in view)
+                await self.write({"type": "returned", "text": returned})
+        if old is not chat and old.quiet():
+            self.drop(old)
+        if chat.folder != self.cfg["folder"]:  # (a chat from another project: the window follows it there)
+            self.cfg["folder"] = chat.folder
+            save_config(self.cfg)
+            await self.broadcast({"type": "settings"})
+        await self.activity()
+
+    def drop(self, chat):
+        """A chat with nothing left to do leaves: it is on disk, and in the list. The task ending its Claude Code."""
+        if chat in self.chats:
+            self.chats.remove(chat)
+        chat.gone = True
+        return asyncio.create_task(chat.shut())
+
+    async def new(self):
+        await self.show(Chat(self))
+
+    async def open(self, ref):
+        chat = self.find(ref)
+        if chat is self.shown:
+            return
+        if chat is None:
+            if ref.startswith("new-"):
+                return
+            chat = Chat(self)
+            chat.load(ref)
+        await self.show(chat)
+        asyncio.create_task(chat.warm())
+
+    async def delete(self, ref):
+        """Before a chat is deleted: whatever it is doing ends."""
+        chat = self.find(ref)
+        if not chat:
+            return
+        if chat is self.shown:
+            await self.new()
+        chat.steers, chat.later, chat.jump, chat.halted = {}, [], None, True
+        if chat.task and not chat.task.done():
+            chat.task.cancel()
+            await asyncio.wait([chat.task], timeout=10)
+        await self.drop(chat)  # (gone before the saved chat is deleted, so nothing writes it back)
+        await self.activity()
+
+    def listed(self):
+        """The open chats the list of chats marks: those working, waiting for you or not yet seen."""
+        return [c for c in self.chats if c.state() or (c is not self.shown and c.log)]
+
+    async def tidy(self):
+        """Claude Code closed for chats out of view that have been quiet a while (the chat itself stays until seen)."""
+        now = time.monotonic()
+        for c in list(self.chats):
+            if c is self.shown or not c.quiet() or not c.client:
+                c.quiet_since = None
+            elif c.quiet_since is None:
+                c.quiet_since = now
+            elif now - c.quiet_since >= QUIET_CLOSE:
+                await c.close_client()
+
+    async def tidy_forever(self):
+        while True:
+            await asyncio.sleep(10)
+            try:
+                await self.tidy()
+            except Exception as ex:
+                print(f"tidy: {ex}", flush=True)
+
+    async def close_all(self):
+        for c in list(self.chats):
+            await c.close_client()
+
+
+class Chat:
+    """One conversation: its Claude Code, its events and whatever it has running."""
+    def __init__(self, hub=None):
+        self.hub = hub or Hub(self)
+        self.cfg = self.hub.cfg
+        self.sockets = self.hub.sockets
+        self.awake = self.hub.awake
+        self.key = uuid.uuid4().hex[:12]
+        self.pinned = None          # its project folder, once it has begun
+        self.partial = ""           # the reply, and its thinking, as far as they have streamed
+        self.partial_think = ""
+        self.unread = False         # finished while out of view
+        self.returned = None        # messages that never went, to hand back when it's in view
+        self.quiet_since = None
+        self.shown_state = ""
+        self.gone = False
+        self.started = time.time()
         self.client = None
-        self.session_id = None      # the conversation shown
+        self.session_id = None      # the conversation
         self.task = None
         self.busy = False
-        self.sockets = set()
-        self.log = []               # events of the conversation shown (replayed to a reopened window)
+        self.log = []               # its events (replayed when it is shown again, or the window reopened)
         self.pending = {}           # permission id -> (future, event)
         self.always = set()
         self.agents = {}
         self.bg_agents = set()
         self.running = set()
         self.last_total = None      # the connection's running total; None until its first reply
-        self.warned = False
         self.seen_calls = set()     # API calls counted (message ids)
         self.ctx = None             # the context meter: {pct, total, max, auto}
-        self.commands = []          # slash commands: [{name, desc, hint}]
         self.turn_tokens = []       # this reply's calls: (model, usage), for a reply that errors before its result
         self.fork = None            # an edit's branch point: {from, at, drops} until its first reply
         self.turn_done = None       # set when the message being answered has its reply
         self.reader = None
         self.agents = {}            # running agents: the Agent call's id -> its task id (to stop it)
         self.running = set()        # agents still working (the Mac stays awake for them too)
-        self.awake = Awake()
         self.bg_agents = set()      # those started in the background (their call returns at once)
-        self.agent_types = ["general-purpose", "Explore", "Plan"]
+        self.connecting = None
         self.shells = {}            # this chat's commands: the Bash call's id -> its state
         self.steers = {}            # sent while Claude works, for its next step: uuid -> {text, fresh}
         self.later = []             # waiting for Claude to finish: [{id, text}]
@@ -669,13 +841,54 @@ class Chat:
         self.restart_due = False    # a settings change waiting for background commands to end
         self.todos = Todos()
 
+    @property
+    def folder(self):
+        return self.pinned or self.cfg["folder"]
+
+    @property
+    def commands(self):
+        return self.hub.commands
+
+    @commands.setter
+    def commands(self, v):
+        self.hub.commands = v
+
+    @property
+    def agent_types(self):
+        return self.hub.agent_types
+
+    @agent_types.setter
+    def agent_types(self, v):
+        self.hub.agent_types = v
+
+    def ref(self):
+        """Its name in the list of chats: the saved chat's id, or a stand-in until Claude Code gives it one."""
+        return self.session_id if self.session_id and not self.fork else "new-" + self.key
+
+    def state(self):
+        if self.pending:
+            return "asking"
+        if self.busy or self.running or self.background():
+            return "working"
+        return "unread" if self.unread else ""
+
+    def quiet(self):
+        """Nothing running, nothing waiting, nothing unseen."""
+        return not (self.state() or self.steers or self.later or self.jump or self.returned or self.between)
+
+    def title(self):
+        return short(next((ev["text"].split(ATTACH)[0] for ev in self.log if ev.get("type") == "user"), "New chat"), 70)
+
+    async def shut(self):
+        """Its Claude Code ended, once any start under way has finished."""
+        if self.connecting:
+            async with self.connecting:
+                pass
+        await self.close_client()
+
     # -- to the window(s)
     def update_awake(self):
-        mode = self.cfg.get("awake", "off")
-        on = mode == "open" or (mode == "working" and (self.busy or bool(self.running) or bool(self.background())))
-        before = (bool(self.awake.caf), self.awake.lid)
-        self.awake.set(on, self.cfg.get("awake_lid", False))
-        return before != (bool(self.awake.caf), self.awake.lid)
+        return self.hub.update_awake()
 
     async def emit(self, ev, keep=True):
         t = ev.get("type")
@@ -687,17 +900,34 @@ class Chat:
             elif t == "agent_done":
                 self.running.discard(ev["agent"])
             if self.update_awake():
-                await self.emit({"type": "awake", "on": bool(self.awake.caf), "lid": self.awake.lid}, keep=False)
-        if keep:
-            self.log.append(ev)
-        dead = []
-        for ws in self.sockets:
-            try:
-                await ws.send_json(ev)
-            except Exception:
-                dead.append(ws)
-        for ws in dead:
-            self.sockets.discard(ws)
+                await self.hub.broadcast({"type": "awake", "on": bool(self.awake.caf), "lid": self.awake.lid})
+        async with self.hub.lock:
+            if keep:
+                self.log.append(ev)
+            if t == "delta":
+                self.partial += ev["text"]
+            elif t == "think_delta":
+                self.partial_think += ev["text"]
+            elif t == "thinking":
+                self.partial_think = ""
+            elif t in ("text", "tool", "done", "error") or (t == "busy" and not ev["busy"]):
+                self.partial = self.partial_think = ""
+            # (settings, commands and the list of chats belong to the window, whichever chat they came from)
+            if self is self.hub.shown or t in ("awake", "settings", "commands", "agent_types", "sessions"):
+                await self.hub.write(ev)
+            elif t == "returned":
+                self.returned = "\n\n".join(x for x in (self.returned, ev["text"]) if x)
+        if t in ("busy", "agent_start", "agent_done", "shell", "perm", "perm_done"):
+            await self.changed()
+
+    async def changed(self):
+        now = self.state()
+        if now == "" and self.shown_state == "working" and self is not self.hub.shown:
+            self.unread, now = True, "unread"  # (it finished out of view)
+        if now != self.shown_state:
+            self.shown_state = now
+            if self in self.hub.chats:
+                await self.hub.activity()
 
     async def set_busy(self, b):
         self.busy = b
@@ -713,6 +943,7 @@ class Chat:
                          "stoppable": bool(c["task"])})
         if self.update_awake():
             await self.emit({"type": "awake", "on": bool(self.awake.caf), "lid": self.awake.lid}, keep=False)
+        await self.changed()
 
     async def shell_result(self, b_id, text, error):
         """A Bash call answered: finished, or gone to the background (its answer says where its output goes)."""
@@ -935,7 +1166,7 @@ class Chat:
             return await self.approve_plan(inp)
         fp = str(inp.get("file_path") or inp.get("notebook_path") or "")
         outside = name in ("Edit", "Write", "MultiEdit", "NotebookEdit") and fp and not os.path.abspath(fp).startswith(
-            (os.path.abspath(self.cfg["folder"]) + os.sep, str(UPLOADS) + os.sep))
+            (os.path.abspath(self.folder) + os.sep, str(UPLOADS) + os.sep))
         if mode == "plan":
             plans = os.path.abspath(HOME / ".claude" / "plans") + os.sep
             if name in EDIT_TOOLS and not (fp and os.path.abspath(fp).startswith(plans)):
@@ -944,7 +1175,7 @@ class Chat:
             return PermissionResultAllow(updated_input=inp)
         pid = uuid.uuid4().hex
         fut = asyncio.get_running_loop().create_future()
-        ev = {"type": "perm", "id": pid, "tool": name, "summary": ("Run this risky command?" if risky(inp.get("command")) else "Run this command?") if name == "Bash" else tool_summary(name, inp, self.cfg["folder"]) + "?",
+        ev = {"type": "perm", "id": pid, "tool": name, "summary": ("Run this risky command?" if risky(inp.get("command")) else "Run this command?") if name == "Bash" else tool_summary(name, inp, self.folder) + "?",
               "detail": inp.get("command") or inp.get("url") or json.dumps(inp, indent=1)[:3000]}
         self.pending[pid] = (fut, ev)
         await self.emit(ev, keep=False)
@@ -993,7 +1224,7 @@ class Chat:
                # Summarize a long chat at ~600k tokens instead of near 1M: every step re-reads the whole chat.
                "CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(self.cfg.get("compact_at", 600000))}
         return ClaudeAgentOptions(
-            cwd=self.cfg["folder"],
+            cwd=self.folder,
             model=self.cfg["model"],
             effort=self.cfg.get("effort") or None,
             thinking={"type": "adaptive", "display": "summarized"},  # (its reasoning, summarized, as Claude Code shows it)
@@ -1065,7 +1296,7 @@ class Chat:
 
     async def warm(self):
         """Started with the window: Claude Code up before the first message, its commands and the chat's context in."""
-        if self.client or self.busy or not self.cfg.get("api_key") or not Path(self.cfg["folder"]).is_dir():
+        if self.gone or self.client or self.busy or not self.cfg.get("api_key") or not Path(self.folder).is_dir():
             return
         try:
             await self.ensure_client()
@@ -1076,13 +1307,14 @@ class Chat:
             await self.close_client()
 
     async def ensure_client(self):
-        self.connecting = getattr(self, "connecting", None) or asyncio.Lock()
+        self.connecting = self.connecting or asyncio.Lock()
         async with self.connecting:  # (the warm-up and a first message at once: one Claude Code, not two)
             await self._connect()
 
     async def _connect(self):
         if self.client:
             return
+        self.pinned = self.folder
         from claude_agent_sdk import ClaudeSDKClient
         try:
             self.client = ClaudeSDKClient(self.options())
@@ -1108,11 +1340,12 @@ class Chat:
         if not self.cfg.get("api_key"):
             await self.emit({"type": "error", "message": "Add your API key in Settings first."}, keep=False)
             return
-        if not Path(self.cfg["folder"]).is_dir():
-            await self.emit({"type": "error", "message": f"The project folder {self.cfg['folder']} doesn't exist. Set it in Settings."}, keep=False)
+        if not Path(self.folder).is_dir():
+            await self.emit({"type": "error", "message": f"The project folder {self.folder} doesn't exist. Set it in Settings."}, keep=False)
             return
         if self.restart_due and not self.background():
             await self.close_client()
+        self.pinned = self.folder
         await self.emit({"type": "user", "text": text, "ts": now_iso()})
         self.halted = False
         self.sent = asyncio.Event()
@@ -1127,7 +1360,7 @@ class Chat:
             kind = g("type") or {"ToolUseBlock": "tool_use", "ToolResultBlock": "tool_result", "TextBlock": "text"}.get(type(b).__name__)
             if role == "assistant" and kind == "tool_use":
                 out.append({"type": "agent_step", "agent": agent, "kind": "tool", "id": g("id"),
-                            "summary": tool_summary(g("name"), g("input") or {}, self.cfg["folder"])})
+                            "summary": tool_summary(g("name"), g("input") or {}, self.folder)})
             elif role == "assistant" and kind == "text" and (g("text") or "").strip():
                 out.append({"type": "agent_step", "agent": agent, "kind": "text", "text": g("text")})
             elif role == "user" and kind == "tool_result":
@@ -1256,7 +1489,7 @@ class Chat:
                 elif isinstance(b, TextBlock) and b.text.strip():
                     await self.emit({"type": "text", "text": b.text})
                 elif isinstance(b, ToolUseBlock):
-                    await self.emit(tool_event(b.id, b.name, b.input or {}, self.cfg["folder"]))
+                    await self.emit(tool_event(b.id, b.name, b.input or {}, self.folder))
                     items = self.todos.use(b.id, b.name, b.input or {})
                     if items is not None:
                         await self.emit({"type": "todos", "items": items})
@@ -1324,11 +1557,15 @@ class Chat:
                 await self.emit({"type": "agent_types", "list": self.agent_types}, keep=False)
             sid = (m.data or {}).get("session_id")
             if m.subtype == "init" and sid:
+                new = sid != self.session_id or bool(self.fork)
                 self.session_id = sid
                 self.fork = None
+                if new:
+                    await self.emit({"type": "session", "id": sid}, keep=False)
+                    await self.hub.activity()
             src = (m.data or {}).get("apiKeySource")
-            if m.subtype == "init" and src and src != "ANTHROPIC_API_KEY" and not self.warned:
-                self.warned = True
+            if m.subtype == "init" and src and src != "ANTHROPIC_API_KEY" and not self.hub.warned:
+                self.hub.warned = True
                 await self.emit({"type": "error", "message": f"Heads up: this isn't using your API key (it's using: {src}), so it may not draw from the credits."})
         elif isinstance(m, ResultMessage):
             self.session_id = m.session_id or self.session_id
@@ -1387,6 +1624,7 @@ class Chat:
         self.shells = {}
         self.session_id = None
         self.fork = None
+        self.pinned = None
         self.log = []
         self.todos = Todos()
         self.always = set()
@@ -1394,6 +1632,10 @@ class Chat:
         self.bg_agents = set()
         self.running = set()
         await self.emit({"type": "reset", "session": None}, keep=False)
+        self.unread, self.shown_state = False, ""
+        if self is not self.hub.shown:  # (cleared out of view: nothing of it is left to see)
+            self.hub.drop(self)
+        await self.hub.activity()
 
     async def export(self):
         if not any(ev.get("type") == "user" for ev in self.log):
@@ -1460,7 +1702,7 @@ class Chat:
                     elif b.get("type") == "text" and b.get("text", "").strip():
                         out.append({"type": "text", "text": b["text"]})
                     elif b.get("type") == "tool_use":
-                        out.append(tool_event(b.get("id"), b.get("name"), b.get("input") or {}, self.cfg["folder"]))
+                        out.append(tool_event(b.get("id"), b.get("name"), b.get("input") or {}, self.folder))
                         items = self.todos.use(b.get("id"), b.get("name"), b.get("input") or {})
                         if items is not None:
                             out.append({"type": "todos", "items": items})
@@ -1482,28 +1724,20 @@ class Chat:
         from claude_agent_sdk import get_subagent_messages, list_subagents
         out = []
         try:
-            for aid in list_subagents(sid, directory=self.cfg["folder"]):
-                for sm in get_subagent_messages(sid, aid, directory=self.cfg["folder"]):
+            for aid in list_subagents(sid, directory=self.folder):
+                for sm in get_subagent_messages(sid, aid, directory=self.folder):
                     if sm.parent_tool_use_id:
                         out += self.step_events(sm.parent_tool_use_id, sm.type, (sm.message or {}).get("content"))
         except Exception:
             pass
         return out
 
-    async def open_chat(self, sid):
-        from claude_agent_sdk import get_session_messages
-        if self.busy:
-            return
-        await self.close_client()
-        self.shells = {}
+    def load(self, sid):
+        """A saved chat read in."""
         self.session_id = sid
-        self.fork = None
-        self.always = set()
-        self.agents = {}
-        self.bg_agents = set()
-        self.running = set()
+        self.pinned = self.cfg["folder"]
         try:
-            self.log = self.events(history(sid, self.cfg["folder"]))
+            self.log = self.events(history(sid, self.folder))
             starts = {ev["agent"]: ev for ev in self.log if ev["type"] == "agent_start"}
             steps = [ev for ev in self.agent_history(sid) if ev["agent"] in starts]
             self.log = [ev for ev in self.log if not (ev["type"] == "agent_done" and starts[ev["agent"]]["bg"])] + steps
@@ -1513,12 +1747,6 @@ class Chat:
                     self.log.append({"type": "agent_done", "agent": a, "status": "completed", "summary": last[-1] if last else "", "ts": None})
         except Exception as ex:
             self.log = [{"type": "error", "message": f"Couldn't read that chat: {ex}"}]
-        await self.emit({"type": "reset", "session": sid}, keep=False)
-        await self.emit({"type": "replay", "on": True}, keep=False)
-        for ev in self.log:
-            await self.emit(dict(ev, hist=True) if ev["type"] == "agent_start" else ev, keep=False)
-        await self.emit({"type": "replay", "on": False}, keep=False)
-        asyncio.create_task(self.warm())
 
     async def edit(self, index, text):
         """Edit (or, with the same text, regenerate from) the chat's index-th message: the chat branches off just
@@ -1529,7 +1757,7 @@ class Chat:
         msgs = []
         if self.session_id:
             try:
-                msgs = history(self.session_id, self.cfg["folder"])
+                msgs = history(self.session_id, self.folder)
             except Exception:
                 msgs = []
         prompts = [i for i, sm in enumerate(msgs) if not sm.parent_tool_use_id and is_prompt(sm)]
@@ -1559,7 +1787,7 @@ class Chat:
         if self.busy or not self.session_id:
             return
         try:
-            msgs = history(self.session_id, self.cfg["folder"])
+            msgs = history(self.session_id, self.folder)
         except Exception:
             return
         prompts = [i for i, sm in enumerate(msgs) if not sm.parent_tool_use_id and is_prompt(sm)]
@@ -1594,6 +1822,7 @@ class Chat:
 # ---------------------------------------------------------------- web server
 def make_app(chat):
     from aiohttp import web, WSMsgType
+    hub = chat.hub
 
     async def index(_):
         return web.Response(text=PAGE.replace("{{VERSION}}", VERSION), content_type="text/html")
@@ -1637,24 +1866,24 @@ def make_app(chat):
         return web.json_response(official["body"])
 
     async def state(_):
-        c = chat.cfg
+        chat = hub.shown
+        c = hub.cfg
         k = c.get("api_key") or ""
         return web.json_response({
             "hasKey": bool(k), "hasAdmin": bool(c.get("admin_key")), "keyHint": (k[:10] + "…" + k[-4:]) if k else "", "folder": c["folder"],
             "folderOk": Path(c["folder"]).is_dir(), "model": c["model"], "models": MODELS, "effort": c.get("effort", "high"), "efforts": EFFORTS, "mode": c["mode"], "modes": list(MODES.items()),
             "credit": c.get("credit", 0),
             "recent": [f for f in c.get("recent", []) if Path(f).is_dir()],
-            "month": c.get("spend", {}).get(month_key(), 0.0), "session": chat.session_id, "busy": chat.busy, "ctx": chat.ctx, "agentTypes": chat.agent_types,
-            "steps": c.get("steps", "collapse"), "hiddenAgents": [a for a in c.get("hidden_agents", []) if a not in chat.running],
+            "month": c.get("spend", {}).get(month_key(), 0.0), "session": chat.ref() if chat.log else None, "busy": chat.busy, "ctx": chat.ctx, "agentTypes": chat.agent_types,
+            "steps": c.get("steps", "collapse"), "hiddenAgents": [a for a in c.get("hidden_agents", []) if a not in hub.running()],
             "awakeOk": Awake.supported(), "awake": c.get("awake", "off"), "awakeModes": list(AWAKE_MODES.items()), "awakeLid": bool(c.get("awake_lid")),
-            "awakeNow": {"on": bool(chat.awake.caf), "lid": chat.awake.lid}, "awakeErr": chat.__dict__.pop("awake_err", None),
+            "awakeNow": {"on": bool(hub.awake.caf), "lid": hub.awake.lid}, "awakeErr": hub.__dict__.pop("awake_err", None),
         })
 
     async def config(req):
         body = await req.json()
-        c = chat.cfg
-        restart = False
-        old_folder = chat.cfg["folder"]
+        c = hub.cfg
+        restart = moved = False
         if body.get("api_key"):
             c["api_key"] = body["api_key"].strip()
             restart = True
@@ -1666,26 +1895,30 @@ def make_app(chat):
             if f != c["folder"]:
                 c["recent"] = list(dict.fromkeys([f, c["folder"], *c.get("recent", [])]))[:6]
                 c["folder"] = f
-                restart = True
-                chat.session_id = None
-                chat.log = []
+                moved = True  # (a chat keeps its folder: the new one starts a new chat, and any at work carry on)
         if body.get("effort") in [e for e, _ in EFFORTS] and body["effort"] != c.get("effort"):
             c["effort"] = body["effort"]
             restart = True  # (taken at start: the chat goes on where it was, at the new effort)
         if body.get("model") in [m for m, _ in MODELS] and body["model"] != c["model"]:
             c["model"] = body["model"]
-            if chat.client and not chat.busy:
-                try:
-                    await chat.client.set_model(c["model"])
-                except Exception:
-                    restart = True
+            for chat in list(hub.chats):
+                if chat.busy:
+                    chat.restart_due = True
+                elif chat.client:
+                    try:
+                        await chat.client.set_model(c["model"])
+                    except Exception:
+                        restart = True
         if body.get("mode") in MODES and body["mode"] != c["mode"]:
             c["mode"] = body["mode"]
-            if chat.client and not chat.busy:
-                try:
-                    await chat.client.set_permission_mode(SDK_MODE[c["mode"]])
-                except Exception:
-                    restart = True
+            for chat in list(hub.chats):
+                if chat.busy:
+                    chat.restart_due = True
+                elif chat.client:
+                    try:
+                        await chat.client.set_permission_mode(SDK_MODE[c["mode"]])
+                    except Exception:
+                        restart = True
         if body.get("credit") in CREDITS:
             c["credit"] = body["credit"]
         if body.get("steps") in ("collapse", "show"):
@@ -1694,18 +1927,18 @@ def make_app(chat):
             c["awake"] = body["awake"]
         if "awake_lid" in body:
             want = bool(body["awake_lid"])
-            if want and not await asyncio.get_running_loop().run_in_executor(None, chat.awake.lid_allowed):
-                err = await asyncio.get_running_loop().run_in_executor(None, chat.awake.allow_lid)
+            if want and not await asyncio.get_running_loop().run_in_executor(None, hub.awake.lid_allowed):
+                err = await asyncio.get_running_loop().run_in_executor(None, hub.awake.allow_lid)
                 if err:
-                    chat.awake_err, want = err, False
+                    hub.awake_err, want = err, False
             c["awake_lid"] = want
         if "awake" in body or "awake_lid" in body:
-            chat.update_awake()
-            if chat.awake.failed:
-                chat.awake_err, chat.awake.failed = chat.awake.failed, None
+            hub.update_awake()
+            if hub.awake.failed:
+                hub.awake_err, hub.awake.failed = hub.awake.failed, None
         if isinstance(body.get("hide_agents"), list):  # (finished agents taken off the Agents panel)
             ids = [str(x) for x in body["hide_agents"] if isinstance(x, str) and len(x) < 100]
-            ids = [x for x in ids if x not in chat.running]  # (one still working stays on the list)
+            ids = [x for x in ids if x not in hub.running()]  # (one still working stays on the list)
             c["hidden_agents"] = (c.get("hidden_agents", []) + [x for x in ids if x not in c.get("hidden_agents", [])])[-3000:]
         if body.get("unhide_agents"):
             c["hidden_agents"] = []
@@ -1716,12 +1949,16 @@ def make_app(chat):
             except (TypeError, ValueError):
                 pass
         save_config(c)
-        if restart and not chat.busy:
-            if chat.background() and c["folder"] == old_folder:  # (a new folder can't wait)
-                chat.restart_due = True
-                await chat.emit({"type": "note", "text": "That change applies once the background commands have ended."}, keep=False)
-            else:
-                await chat.close_client()
+        if restart:
+            for chat in list(hub.chats):
+                if chat.busy or chat.background():
+                    chat.restart_due = True
+                    if chat is hub.shown and not chat.busy:
+                        await chat.emit({"type": "note", "text": "That change applies once the background commands have ended."}, keep=False)
+                else:
+                    await chat.close_client()
+        if moved:
+            await hub.new()
         return await state(req)
 
     async def pick_folder(_):
@@ -1736,30 +1973,45 @@ def make_app(chat):
 
     async def sessions(_):
         from claude_agent_sdk import list_sessions
-        if not Path(chat.cfg["folder"]).is_dir():
-            return web.json_response([])
-        try:
-            ss = list_sessions(directory=chat.cfg["folder"], limit=60, include_worktrees=False)
-        except Exception:
+        folder = hub.cfg["folder"]
+        if not Path(folder).is_dir():
             ss = []
+        else:
+            try:
+                ss = list_sessions(directory=folder, limit=60, include_worktrees=False)
+            except Exception:
+                ss = []
         out = []
         for s in ss:
             title = s.custom_title or s.summary or s.first_prompt or "Chat"
             out.append({"id": s.session_id, "title": short(title, 70), "when": s.last_modified})
-        return web.json_response(out)
+        # Open chats: marked in the list, and added to it if not saved yet (or from another project)
+        have, extra = {x["id"]: x for x in out}, []
+        for c in hub.listed():
+            row = have.get(c.ref())
+            if row:
+                row["state"] = c.state()
+            else:
+                title = c.title() + ("" if c.folder == folder else " · " + (Path(c.folder).name or c.folder))
+                extra.append({"id": c.ref(), "title": title, "when": int(c.started * 1000), "state": c.state()})
+        return web.json_response(sorted(extra, key=lambda x: -x["when"]) + out)
 
     async def rename(req):
         from claude_agent_sdk import rename_session
         body = await req.json()
-        rename_session(body["id"], body["title"], directory=chat.cfg["folder"])
+        if not body["id"].startswith("new-"):
+            rename_session(body["id"], body["title"], directory=hub.cfg["folder"])
         return web.json_response({"ok": True})
 
     async def delete(req):
         from claude_agent_sdk import delete_session
         body = await req.json()
-        if body["id"] == chat.session_id:
-            await chat.new_chat()
-        delete_session(body["id"], directory=chat.cfg["folder"])
+        chat = hub.find(body["id"])
+        sid = chat.session_id if chat and not chat.fork else body["id"]
+        folder = chat.folder if chat else hub.cfg["folder"]
+        await hub.delete(body["id"])
+        if sid and not sid.startswith("new-"):
+            delete_session(sid, directory=folder)
         return web.json_response({"ok": True})
 
     async def upload(req):
@@ -1792,16 +2044,9 @@ def make_app(chat):
     async def ws_handler(req):
         ws = web.WebSocketResponse(heartbeat=30)
         await ws.prepare(req)
-        chat.sockets.add(ws)
-        await ws.send_json({"type": "reset", "session": chat.session_id})
-        await ws.send_json({"type": "replay", "on": True})
-        for ev in chat.log:
-            await ws.send_json(ev)
-        await ws.send_json({"type": "replay", "on": False})
-        await ws.send_json({"type": "busy", "busy": chat.busy})
-        await ws.send_json(chat.queued())
-        for _, ev in chat.pending.values():
-            await ws.send_json(ev)
+        async with hub.lock:
+            await hub.replay(ws.send_json)
+            hub.sockets.add(ws)
         async for msg in ws:
             if msg.type != WSMsgType.TEXT:
                 continue
@@ -1810,6 +2055,7 @@ def make_app(chat):
             except Exception:
                 continue
             t = m.get("type")
+            chat = hub.shown
             if t == "send" and m.get("text", "").strip():
                 await chat.send(m["text"].strip(), "later" if m.get("when") == "later" else "next")
             elif t == "unqueue" and m.get("id"):
@@ -1821,7 +2067,7 @@ def make_app(chat):
             elif t == "stop_agent" and m.get("agent"):
                 await chat.stop_agent(m["agent"])
             elif t == "new":
-                await chat.new_chat()
+                await hub.new()
             elif t == "background" and m.get("id"):
                 await chat.to_background(m["id"])
             elif t == "stop_shell" and m.get("id"):
@@ -1833,17 +2079,17 @@ def make_app(chat):
             elif t == "rewind" and isinstance(m.get("index"), int):
                 await chat.rewind(m["index"], bool(m.get("files")))
             elif t == "open" and m.get("id"):
-                await chat.open_chat(m["id"])
+                await hub.open(str(m["id"]))
             elif t == "perm" and m.get("id") in chat.pending:
                 fut, _ = chat.pending[m["id"]]
                 if not fut.done():
                     fut.set_result((bool(m.get("allow")), str(m.get("answer") or "")[:4000] if "answer" in m else bool(m.get("always"))))
-        chat.sockets.discard(ws)
+        hub.sockets.discard(ws)
         return ws
 
     import hmac
     import secrets
-    chat.token = os.environ.get("CREDIT_CODE_TOKEN") or secrets.token_urlsafe(32)
+    token = chat.token = hub.token = os.environ.get("CREDIT_CODE_TOKEN") or secrets.token_urlsafe(32)
     hosts = (f"127.0.0.1:{PORT}", f"localhost:{PORT}")
 
     @web.middleware
@@ -1858,11 +2104,11 @@ def make_app(chat):
             return web.Response(status=403, text="Forbidden")
         if req.path == "/ping":
             return await handler(req)
-        if req.path == "/" and hmac.compare_digest(req.query.get("k", ""), chat.token):
+        if req.path == "/" and hmac.compare_digest(req.query.get("k", ""), token):
             r = web.HTTPFound("/")
-            r.set_cookie("creditcode", chat.token, httponly=True, samesite="Strict", path="/")
+            r.set_cookie("creditcode", token, httponly=True, samesite="Strict", path="/")
             raise r
-        if not hmac.compare_digest(req.cookies.get("creditcode", ""), chat.token):
+        if not hmac.compare_digest(req.cookies.get("creditcode", ""), token):
             return web.Response(status=403, text=f"Open {APP_NAME} from its icon.")
         resp = await handler(req)
         resp.headers["X-Frame-Options"] = "DENY"
@@ -1871,6 +2117,13 @@ def make_app(chat):
         return resp
 
     app = web.Application(middlewares=[guard])
+
+    async def tidying(_):
+        task = asyncio.create_task(hub.tidy_forever())
+        yield
+        task.cancel()
+
+    app.cleanup_ctx.append(tidying)
     app.router.add_get("/", index)
     app.router.add_get("/ping", ping)
 
@@ -1882,10 +2135,10 @@ def make_app(chat):
     app.router.add_get("/api/open", open_link)
 
     async def commands(_):
-        return web.json_response(chat.commands)
+        return web.json_response(hub.commands)
 
     async def warm(_):
-        asyncio.create_task(chat.warm())
+        asyncio.create_task(hub.shown.warm())
         return web.Response(text="ok")
 
     app.router.add_get("/api/commands", commands)
@@ -1900,7 +2153,7 @@ def make_app(chat):
     app.router.add_get("/api/state", state)
 
     async def shell(req):
-        return web.json_response({"text": chat.shell_output(req.query.get("id", ""))})
+        return web.json_response({"text": hub.shown.shell_output(req.query.get("id", ""))})
 
     app.router.add_get("/api/shell", shell)
     app.router.add_get("/api/official", official_cost)
@@ -1961,7 +2214,7 @@ def serve(open_browser):
     async def on_stop(_):
         chat.awake.off()
         stop_children()
-        await chat.close_client()
+        await chat.hub.close_all()
 
     app.on_shutdown.append(on_stop)
     print(f"{time.strftime('%Y-%m-%d %H:%M')} {APP_NAME} {VERSION} on {url}", flush=True)
@@ -2022,6 +2275,8 @@ select{font:inherit;color:inherit}
 .item button.t{flex:1;min-width:0;text-align:left;border:0;background:none;padding:6px 10px;border-radius:8px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:14px;color:var(--soft)}
 .item:hover{background:var(--hover)}.item.on{background:var(--hover)}.item.on button.t{color:var(--fg);font-weight:500}
 .item .x{border:0;background:none;color:var(--muted);padding:4px 8px;visibility:hidden;font-size:12px}.item:hover .x{visibility:visible}
+.item .mark{width:8px;height:8px;border-radius:50%;margin-left:10px;flex-shrink:0}.item .mark+.t{padding-left:7px}
+.item.working .mark{background:var(--accent);animation:pulse 1.2s ease-in-out infinite}.item.asking .mark{background:var(--amber)}.item.unread .mark{background:var(--ok)}
 #side footer{padding:10px 14px 14px;border-top:1px solid var(--line);font-size:12px;color:var(--muted);display:flex;align-items:center;gap:8px}
 #side footer #spend{flex:1;line-height:1.4}#spendIn{width:72px;font:inherit;color:var(--fg);background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:1px 4px}#side footer a{color:var(--muted)}
 #setBtn{border:0;background:none;color:var(--muted);font-size:18px;padding:4px 6px;border-radius:6px}#setBtn:hover{background:var(--hover);color:var(--fg)}
@@ -2140,7 +2395,6 @@ body.agents-open #agents{display:flex}
 #agentsClose{border:0;background:none;color:var(--muted);border-radius:6px;padding:2px 8px}#agentsClose:hover{background:var(--hover);color:var(--fg)}
 #anew{margin:0 12px 10px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:8px 10px}
 #anew.need{animation:need .6s}@keyframes need{0%,100%{border-color:var(--line)}30%,70%{border-color:var(--accent)}}
-.aqueued{font-size:12px;color:var(--muted);margin-top:6px}.aqueued a{color:var(--muted)}
 #anew textarea{width:100%;border:0;background:none;resize:vertical;font:inherit;font-size:14px;color:var(--fg);outline:none;min-height:40px}
 #anew .row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.abranch{font-size:12px;color:var(--muted);display:flex;align-items:center;gap:4px;cursor:pointer}#anew .sp{flex:1}#anew .btn{padding:4px 12px;font-size:13px}
 #ascroll{flex:1;min-height:0;overflow:auto;padding:0 12px 16px}
@@ -2446,7 +2700,7 @@ function agentCard(id, ev) {
   const el = div("acard"); el.id = "ag-" + id;
   el.innerHTML = "<div class='ahead'><span class='dot'></span><span class='aname'></span></div><div class='ameta'></div>" +
     "<div class='abody'><details class='aprompt'><summary>Task it was given</summary><div></div></details><details class='asteplist'><summary></summary><div class='asteps'></div></details><div class='aresult bot' hidden></div></div>";
-  const a = { el, start: Date.now(), status: "running", tools: 0, now: "", steps: {}, meta: el.querySelector(".ameta"), hist: replaying };
+  const a = { el, start: Date.now(), status: "running", tools: 0, now: "", steps: {}, meta: el.querySelector(".ameta"), hist: replaying && !ev?.live };
   agents[id] = a;
   const tog = () => el.classList.toggle("open"); el.querySelector(".ahead").onclick = tog; a.meta.onclick = tog;
   alist.prepend(el); return a;
@@ -2494,26 +2748,18 @@ setInterval(() => { for (const a of Object.values(agents)) if (a.status === "run
 function fillTypes(list) { const s = $("#atype"), v = s.value; s.innerHTML = ""; for (const t of list || []) { const o = document.createElement("option"); o.value = t; o.textContent = t; s.appendChild(o); } s.value = (list || []).includes(v) ? v : "general-purpose"; }
 $("#agentsBtn").onclick = () => showAgents(!document.body.classList.contains("agents-open"));
 $("#agentsClose").onclick = () => showAgents(false);
-// Start agent: while Claude works, the agent is queued (one at a time) and asked for when the reply ends; with no task
-// typed, the task box says so (it did nothing).
-let agentQueued = null;
-function showQueued() {
-  let q = $("#aqueued");
-  if (!agentQueued) { q?.remove(); return; }
-  if (!q) { q = div("aqueued"); q.id = "aqueued"; $("#anew").appendChild(q); }
-  q.innerHTML = "Queued: the agent starts when Claude finishes this reply. <a href='#'>Cancel</a>";
-  q.querySelector("a").onclick = (e) => { e.preventDefault(); agentQueued = null; showQueued(); };
-}
+// Start agent: while Claude works, the request waits in this chat's queue until the reply ends; with no task typed,
+// the task box says so (it did nothing).
 $("#astart").onclick = () => {
   const task = $("#atask").value.trim();
   if (!task) { const t = $("#atask"); t.focus(); t.placeholder = "Type the agent's task here first…"; $("#anew").classList.remove("need"); void $("#anew").offsetWidth; $("#anew").classList.add("need"); return; }
   const type = $("#atype").value || "general-purpose";
   const branch = $("#abranch").checked, model = $("#amodel").value, effort = $("#aeffort").value;
-  const msg = JSON.stringify({ type: "send", text: "Start a " + type + " agent (the Agent tool, subagent_type \"" + type + "\"" +
+  const msg = JSON.stringify({ type: "send", when: "later", text: "Start a " + type + " agent (the Agent tool, subagent_type \"" + type + "\"" +
     (model ? ", model \"" + model + "\"" : "") + (effort ? ", effort \"" + effort + "\"" : "") +
     (branch ? ", isolation \"worktree\" so it works on its own branch" : "") + ") on this task, then tell me what it found" +
     (branch ? ". When it's done, review its changes and merge its branch into the current branch and remove its worktree and branch, unless something in them is wrong: then tell me instead" : "") + ":\n\n" + task });
-  if (busy) { agentQueued = msg; showQueued(); } else ws.send(msg);
+  ws.send(msg);
   $("#atask").value = ""; $("#atask").placeholder = "Give an agent a task…";
 };
 $("#atask").onkeydown = (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) $("#astart").click(); };
@@ -2561,7 +2807,7 @@ function handle(ev) {
       endLive();
       const d = document.createElement("details"); d.className = "tool"; const s = document.createElement("summary"); s.innerHTML = "<span class='dot'></span><span class='tx'></span>"; s.querySelector(".tx").textContent = ev.summary; s.title = ev.summary; d.appendChild(s);
       if (ev.diff) showDiff(d, ev);
-      d.dataset.done = ev.summary; tools[ev.id] = d; setTool(d, replaying ? "done" : "running"); add(d); break; }
+      d.dataset.done = ev.summary; tools[ev.id] = d; setTool(d, replaying && !ev.running ? "done" : "running"); add(d); break; }
     case "tool_result": {
       const d = tools[ev.id]; if (!d) break; d.classList.add(ev.error ? "bad" : "ok");
       setTool(d, shells[ev.id]?.status === "running" ? "bg" : "done"); refreshGroup(d.closest(".steps"));
@@ -2584,14 +2830,15 @@ function handle(ev) {
         const rb = document.createElement("button"); rb.className = "regen"; rb.textContent = "↻ Regenerate"; rb.title = "Ask the last message again";
         rb.onclick = () => { const boxes = document.querySelectorAll(".ubox[data-idx]"); const last = boxes[boxes.length - 1]; if (last && !busy) ws.send(JSON.stringify({ type: "edit", index: +last.dataset.idx, text: last.dataset.text })); };
         row.appendChild(rb); document.querySelectorAll(".regen").forEach((x) => x.remove()); add(row); }
-      st.month = ev.month; showSpend(); loadOfficial();
-      if (ev.session && ev.session !== current) { current = ev.session; }
-      loadList();
+      if (!replaying) { st.month = ev.month; showSpend(); loadOfficial(); loadList(); }
       break;
     case "compacted": endLive(); add(div("msg note compact", "Chat condensed here · Claude works from a summary of everything above")); break;
     case "note": endLive(); add(div("msg note", escapeHtml(ev.text))); break;
     case "error": endLive(); add(div("msg err", escapeHtml(ev.message))); break;
     case "busy": setBusy(ev.busy); break;
+    case "session": current = ev.id; loadList(); break;
+    case "activity": st.month = ev.month; showSpend(); loadList(); break;
+    case "spend": st.month = ev.month; showSpend(); break;
     case "sessions": loadList(); break;
   }
 }
@@ -2620,7 +2867,7 @@ function plan(ev) {
 }
 async function refreshSettings() {
   st = await (await fetch("/api/state")).json();
-  $("#model").value = st.model; $("#effort").value = st.effort; $("#mode").value = st.mode; $("#mode").classList.toggle("warn", st.mode === "never"); fitBar(); showSpend();
+  $("#model").value = st.model; $("#effort").value = st.effort; $("#mode").value = st.mode; $("#mode").classList.toggle("warn", st.mode === "never"); fitBar(); showFolder(); showSpend(); loadList();
 }
 function filterChats() {
   const q = $("#search").value.trim().toLowerCase(); let head = null, shown = 0;
@@ -2733,7 +2980,7 @@ function perm(ev) {
 }
 function setBusy(b) {
   busy = b; $("#astart").title = b ? "Claude is working: the agent starts when this reply ends" : "";
-  if (!b && agentQueued && ws?.readyState === 1) { ws.send(agentQueued); agentQueued = null; showQueued(); } updateSend();
+  updateSend();
   let t = document.getElementById("typing"); if (b && !t) { t = div("msg typing", "<span class='spark-spin'>" + ICON.spin + "</span><span>Working…</span>"); t.id = "typing"; msgs.appendChild(t); feed.scrollTop = feed.scrollHeight; } else if (!b && t) t.remove();
 }
 const ATTACH = "\n\nAttached files (read them with the Read tool):\n";
@@ -2804,14 +3051,16 @@ async function loadList() {
   for (const s of list) {
     titles[s.id] = s.title;
     const g = day(s.when); if (g !== lastG) { box.appendChild(div("grp", g)); lastG = g; }
-    const it = div("item"); it.dataset.id = s.id;
-    const t = document.createElement("button"); t.className = "t"; t.textContent = s.title; t.title = s.title + "\n" + new Date(s.when).toLocaleString();
+    const it = div("item" + (s.state ? " " + s.state : "")); it.dataset.id = s.id;
+    const mark = { working: "Working", asking: "Waiting for your answer", unread: "Finished: not seen yet" }[s.state];
+    const t = document.createElement("button"); t.className = "t"; t.textContent = s.title; t.title = s.title + "\n" + (mark || new Date(s.when).toLocaleString());
     t.onclick = () => ws.send(JSON.stringify({ type: "open", id: s.id }));
     t.ondblclick = async () => { const n = prompt("Rename chat", s.title); if (n) { await fetch("/api/rename", { method: "POST", body: JSON.stringify({ id: s.id, title: n }) }); loadList(); } };
     const x = document.createElement("button"); x.className = "x"; x.innerHTML = ICON.x; x.title = "Delete chat";
     x.onclick = async () => { if (confirm("Delete this chat?")) { await fetch("/api/delete", { method: "POST", body: JSON.stringify({ id: s.id }) }); loadList(); } };
+    if (mark) { const d = document.createElement("i"); d.className = "mark"; d.title = mark; it.appendChild(d); }
     it.append(t, x); box.appendChild(it);
-    const o = document.createElement("option"); o.value = s.id; o.textContent = s.title; menu.appendChild(o);
+    const o = document.createElement("option"); o.value = s.id; o.textContent = (mark ? "\u25cf " : "") + s.title; menu.appendChild(o);
   }
   markList(); filterChats();
 }
@@ -2898,7 +3147,6 @@ function closeMenu() { hideMenu(); input.focus(); }
 async function choose(item, id) {
   closeMenu();
   if (item.key === "folder") {
-    if (busy) return add(div("msg note", "Change the folder after this reply ends, or stop it first."));
     if (id === null) id = (await (await fetch("/api/folder", { method: "POST" })).json()).folder;
     if (!id || id === st.folder) return;
     await saveCfg({ folder: id }); ws.send(JSON.stringify({ type: "new" })); await loadList(); return;
