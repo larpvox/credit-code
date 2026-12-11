@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "Credit Code"
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 HOME = Path.home()
 DATA = HOME / ".credit-code"
@@ -679,9 +679,18 @@ class Hub:
         async with self.lock:
             await self.write(ev)
 
+    def running_cost(self):
+        """What the replies under way have cost so far, from their calls' tokens (counted for good when each ends)."""
+        return sum(price(c.turn_tokens) for c in {*self.chats, self.shown} if c.busy or c.bg)
+
+    def spend(self):
+        """The month's count with the replies under way, for the window: {month, running}."""
+        run = round(self.running_cost(), 4)
+        return {"month": round(self.cfg.get("spend", {}).get(month_key(), 0.0) + run, 4), "running": run}
+
     async def activity(self):
         """A chat started, finished or wants an answer: the list of chats shows it."""
-        await self.broadcast({"type": "activity", "month": self.cfg.get("spend", {}).get(month_key(), 0.0)})
+        await self.broadcast({"type": "activity", **self.spend()})
 
     async def replay(self, send):
         """The shown chat as it stands, to a window."""
@@ -705,7 +714,7 @@ class Hub:
         await send(c.queued())
         if c.ctx:
             await send({"type": "context", **c.ctx})
-        await send({"type": "spend", "month": self.cfg.get("spend", {}).get(month_key(), 0.0)})
+        await send({"type": "spend", **self.spend()})
         for _, ev in list(c.pending.values()):
             await send(ev)
 
@@ -1477,6 +1486,7 @@ class Chat:
             if m.usage and m.message_id and m.message_id not in self.seen_calls:
                 self.seen_calls.add(m.message_id)
                 self.turn_tokens.append((m.model or self.cfg["model"], dict(m.usage)))
+                await self.hub.broadcast({"type": "spend", **self.hub.spend()})  # (the count goes up as Claude works)
                 if not m.parent_tool_use_id:
                     self.context_soon()
             if m.parent_tool_use_id:
@@ -1586,7 +1596,7 @@ class Chat:
             self.turn_tokens = []
             save_config(self.cfg)
             print(f"{time.strftime('%Y-%m-%d %H:%M')} reply cost {delta:.4f} (total_cost_usd {m.total_cost_usd}) month {self.cfg['spend'][mk]:.4f}", flush=True)
-            msg = {"type": "done", "cost": round(max(0.0, delta), 4), "month": self.cfg["spend"][mk], "session": self.session_id, "cached": cached, "ts": now_iso()}
+            msg = {"type": "done", "cost": round(max(0.0, delta), 4), "month": round(self.cfg["spend"][mk] + self.hub.running_cost(), 4), "session": self.session_id, "cached": cached, "ts": now_iso()}
             if m.is_error:
                 if self.halted:  # (stopped here: not a problem to report)
                     await self.emit({"type": "note", "text": "Interrupted to send your message." if self.jump else "Stopped."})
@@ -1874,7 +1884,7 @@ def make_app(chat):
             "folderOk": Path(c["folder"]).is_dir(), "model": c["model"], "models": MODELS, "effort": c.get("effort", "high"), "efforts": EFFORTS, "mode": c["mode"], "modes": list(MODES.items()),
             "credit": c.get("credit", 0),
             "recent": [f for f in c.get("recent", []) if Path(f).is_dir()],
-            "month": c.get("spend", {}).get(month_key(), 0.0), "session": chat.ref() if chat.log else None, "busy": chat.busy, "ctx": chat.ctx, "agentTypes": chat.agent_types,
+            "month": hub.spend()["month"], "running": hub.spend()["running"], "session": chat.ref() if chat.log else None, "busy": chat.busy, "ctx": chat.ctx, "agentTypes": chat.agent_types,
             "steps": c.get("steps", "collapse"), "hiddenAgents": [a for a in c.get("hidden_agents", []) if a not in hub.running()],
             "awakeOk": Awake.supported(), "awake": c.get("awake", "off"), "awakeModes": list(AWAKE_MODES.items()), "awakeLid": bool(c.get("awake_lid")),
             "awakeNow": {"on": bool(hub.awake.caf), "lid": hub.awake.lid}, "awakeErr": hub.__dict__.pop("awake_err", None),
@@ -2830,15 +2840,15 @@ function handle(ev) {
         const rb = document.createElement("button"); rb.className = "regen"; rb.textContent = "↻ Regenerate"; rb.title = "Ask the last message again";
         rb.onclick = () => { const boxes = document.querySelectorAll(".ubox[data-idx]"); const last = boxes[boxes.length - 1]; if (last && !busy) ws.send(JSON.stringify({ type: "edit", index: +last.dataset.idx, text: last.dataset.text })); };
         row.appendChild(rb); document.querySelectorAll(".regen").forEach((x) => x.remove()); add(row); }
-      if (!replaying) { st.month = ev.month; showSpend(); loadOfficial(); loadList(); }
+      if (!replaying) { st.month = ev.month; st.running = 0; showSpend(); loadOfficial(); loadList(); }
       break;
     case "compacted": endLive(); add(div("msg note compact", "Chat condensed here · Claude works from a summary of everything above")); break;
     case "note": endLive(); add(div("msg note", escapeHtml(ev.text))); break;
     case "error": endLive(); add(div("msg err", escapeHtml(ev.message))); break;
     case "busy": setBusy(ev.busy); break;
     case "session": current = ev.id; loadList(); break;
-    case "activity": st.month = ev.month; showSpend(); loadList(); break;
-    case "spend": st.month = ev.month; showSpend(); break;
+    case "activity": st.month = ev.month; st.running = ev.running; showSpend(); loadList(); break;
+    case "spend": st.month = ev.month; st.running = ev.running; showSpend(); break;
     case "sessions": loadList(); break;
   }
 }
@@ -3070,15 +3080,15 @@ $("#menu").onchange = (e) => ws.send(JSON.stringify(e.target.value ? { type: "op
 
 let official = null;
 function showSpend() {
-  const o = official && official.usd != null;
-  $("#spend").innerHTML = (o ? "$" + official.usd.toFixed(2) : "≈ $" + (st.month || 0).toFixed(2)) + " this month<br>" + (o ? "" : "<a href='#' id='spendEdit'>Edit</a> · ") + "<a href='#' id='costLink'>Console</a>";
+  const o = official && official.usd != null, used = o ? official.usd + (st.running || 0) : st.month || 0;  // (Anthropic's figure, plus the replies under way)
+  $("#spend").innerHTML = (o && !st.running ? "$" : "≈ $") + used.toFixed(2) + " this month<br>" + (o ? "" : "<a href='#' id='spendEdit'>Edit</a> · ") + "<a href='#' id='costLink'>Console</a>";
   if (!o) $("#spendEdit").onclick = (e) => { e.preventDefault(); editSpend(); };
   $("#spend").title = o ? "From Anthropic's cost report" + (official.asof ? ", up to " + new Date(official.asof).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "") + ". It runs a few hours behind; this app's own count is ≈ $" + (st.month || 0).toFixed(2) + "."
     : (official && official.error ? "Cost API: " + official.error + ". Showing this app's own count." : "This app's own count. Add an Admin key in Settings for the exact figure.");
   $("#costLink").onclick = (e) => { e.preventDefault(); fetch("/api/open?u=cost"); };
   $("#spend").classList.toggle("metered", !!st.credit);
   if (st.credit) {
-    const used = o ? official.usd : st.month || 0, pct = Math.min(100, 100 * used / st.credit);
+    const pct = Math.min(100, 100 * used / st.credit);
     const m = div("meter" + (pct >= 90 ? " hi" : pct >= 70 ? " mid" : "")); m.setAttribute("role", "meter"); m.setAttribute("aria-valuenow", Math.round(pct));
     m.innerHTML = "<i style='width:" + pct + "%'></i>"; const left = document.createElement("div"); left.textContent = "$" + Math.max(0, st.credit - used).toFixed(2) + " left of $" + st.credit;
     $("#spend").append(m, left);

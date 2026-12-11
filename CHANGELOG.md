@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.1
+
+- The month's cost count goes up as Claude works, not only when a reply ends
+
 ## 1.3.0
 
 - Switch chats, or start a new one, while Claude is still working: each chat carries on by itself

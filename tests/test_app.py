@@ -190,6 +190,28 @@ class Features(unittest.TestCase):
 
         asyncio.run(go())
 
+    def test_the_count_goes_up_during_a_reply(self):
+        from claude_agent_sdk import AssistantMessage, TextBlock
+
+        async def go():
+            chat, seen = app.Chat(), []
+
+            class WS:
+                async def send_json(self, ev):
+                    seen.append(ev)
+            chat.sockets.add(WS())
+            chat.cfg.setdefault("spend", {})[app.month_key()] = 1.0
+            chat.busy = True
+            m = AssistantMessage(content=[TextBlock("hi")], model="claude-opus-5-5", message_id="m1",
+                                 usage={"input_tokens": 0, "output_tokens": 50_000})
+            await chat.handle_msg(m)
+            live = [e for e in seen if e["type"] == "spend"][-1]
+            self.assertEqual((live["month"], live["running"]), (2.0, 1.0))
+            await chat.handle_msg(m)  # (the same call again counts once)
+            self.assertEqual([e for e in seen if e["type"] == "spend"][-1]["month"], 2.0)
+
+        asyncio.run(go())
+
     def test_export_text(self):
         text = app.chat_markdown([{"type": "user", "text": "Hi"}, {"type": "tool", "summary": "Ran: ls"}, {"type": "text", "text": "Done."}])
         for part in ("## You", "Hi", "- Ran: ls", "Done."):
